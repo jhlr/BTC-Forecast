@@ -118,7 +118,8 @@ def finetune(
         mlflow.log_metrics({f"{nome}_dir": m["acuracia"], f"{nome}_mape": m["mape"]})
         metrics[nome] = m
         print(f"  {nome:5} dir={m['acuracia']:.2%} MAPE={m['mape']:.2%}")
-    mlflow.log_metric("mape_naive", m["mape_naive"])
+
+    mlflow.log_metric("mape_naive", m["mape_naive"])  # type: ignore
     mlflow.log_artifacts(out, artifact_path="model")
     mlflow.end_run()
     print("\nMLflow: rode 'mlflow ui'. O core/app usam o ajustado automaticamente.")
