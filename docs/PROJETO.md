@@ -1,0 +1,254 @@
+# BTC · Previsão de preço com Chronos
+
+Predição de série temporal do preço do Bitcoin usando o **Chronos** (modelo
+foundation pré-treinado da Amazon, em PyTorch), com visualização em Streamlit,
+fine-tuning opcional e versionamento de modelos via MLflow.
+
+> Resumo honesto: prever a **direção** do BTC em horizonte curto é
+> essencialmente passeio aleatório (~50% em avaliação justa). Ver
+> [Conclusões técnicas](#conclusões-técnicas).
+
+---
+
+## 1. O modelo
+
+- Base: **`amazon/chronos-bolt-small`** (~50 MB, baixado do HuggingFace na 1ª execução).
+- É **zero-shot**: por padrão não treinamos nada. Recebe uma janela de preços
+  (contexto) e prevê os próximos `horizon` candles, devolvendo **quantis**
+  (10% / 50% / 90%) — daí a "faixa de incerteza".
+- Arquitetura (de `models/*/config.json`): T5 encoder-decoder, `d_model=512`,
+  6+6 camadas, 8 heads. **`context_length=2048`** (janela máxima) e
+  **`prediction_length=64`** (fixo).
+- Chronos **normaliza o contexto** (tira média/escala) antes de prever — ele não
+  enxerga o preço absoluto, só o formato da janela. Por isso lida razoavelmente
+  com escalas/valores diferentes sem retreino.
+- Device: escolhido automaticamente em `core.pick_device()` → **MPS** (Apple
+  Silicon) > CUDA > CPU. Constante `core.DEVICE`.
+
+---
+
+## 2. Estrutura — pacote `src/`
+
+É uma biblioteca importável acionada por operação: `python -m src <op> [args]`.
+O 1º argumento é sempre a operação; o resto é repassado.
+
+| Arquivo | Papel |
+|---|---|
+| `src/__main__.py` | Dispatch por operação (`match op`); importa o stack só da op chamada. |
+| `src/__init__.py` | API pública **lazy** (`from src import forecast, backtest…` sem puxar torch). |
+| `src/core.py` | Núcleo: dados, modelo, previsão, backtest. |
+| `src/app.py` | App Streamlit + Plotly. |
+| `src/finetune.py` | Fine-tuning da head (op `tune`). |
+| `src/make_data.py` | Download de candles da Binance (op `make`). |
+| `src/log_base.py` | Registra o base zero-shot no MLflow (op `base`). |
+| `src/revert.py` | Restaura modelo do MLflow ou de snapshot local (op `undo`). |
+| `src/save.py` | Salva o modelo ativo como snapshot local (op `save`). |
+
+Cada submódulo expõe `main(argv=None)` e tem guarda `if __name__ == "__main__"`.
+
+### Operações (CLI)
+
+```
+python -m src run                 # app Streamlit (sobe via st_init na porta 8500)
+python -m src tune [args]         # fine-tuning -> models/chronos-btc
+python -m src make [args]         # baixa candles da Binance -> data/
+python -m src bt [args]           # backtest direcional do modelo ativo
+python -m src base [args]         # registra o Chronos base no MLflow
+python -m src undo                # restaura a melhor run do MLflow (por ft_dir)
+python -m src undo base|best|temp # restaura snapshot local models/chronos-<nome>
+python -m src undo --list         # só mostra o ranking do MLflow
+python -m src save best|base|temp # salva o ativo (chronos-btc) -> models/chronos-<nome>
+```
+
+### Funções do núcleo (`src/core.py`)
+
+- `load_series(path)` → série de fechamento indexada por tempo.
+- `load_pipeline(model=None)` → carrega o Chronos (usa `models/chronos-btc` se
+  existir, senão o base) no `DEVICE`.
+- `forecast(pipe, close, context, horizon, back=0, passo=None)` → DataFrame com
+  `low/mid/high` + coluna `real`. **`back>0`** começa a previsão `back` candles
+  antes do fim (essa parte cai sobre dados conhecidos → autovalidação). `passo`
+  define o espaçamento dos timestamps futuros (delta).
+- `forecast_holdout(pipe, close, context, horizon)` → prevê as últimas `horizon`
+  velas reais (compara previsto × real).
+- `backtest(pipe, close, context, horizon, n_windows, batch, progress)` → dict
+  com acurácia direcional, baseline (classe majoritária), MAPE Chronos e MAPE
+  naive (preço não muda), em janelas deslizantes.
+- `fetch_recent(interval, limit)` / `append_live(close, path)` → candles ao vivo
+  da Binance (modo tempo real do app).
+- `interval_from_path(path)` → `'btc_5m_raw.csv' → '5m'`.
+- `freq_from_interval('5m') → '5min'` / `step_from_interval('5m') → Timedelta`.
+- `resample_series(close, interval)` → reamostra pegando o último fechamento de
+  cada bin (`resample(freq).last().dropna()`).
+
+---
+
+## 3. Dados
+
+- Candles OHLCV do **BTC/USDT** da API pública da Binance. BTC/USDT existe desde
+  ~17/08/2017 (não há preço por minuto desde 2010).
+- O app usa o **5m como base única** (`data/btc_5m_raw.csv`, ~927k velas);
+  granularidades maiores saem por **reamostragem** (delta). Ver
+  [Delta / reamostragem](#5-delta--reamostragem).
+- `data/btc_1h_raw.csv` (~77k velas) ainda existe e é o default de alguns
+  scripts CLI (`tune`, `base`), mas o app não depende dele.
+- Modo tempo real grava append em `data/btc_<interval>_live.csv`.
+
+Gerar dados:
+```
+python -m src make --interval 5m --start 2017-08-17    # desde o início, em 5m
+python -m src make --interval 1h --days 365            # último ano em 1h
+```
+
+---
+
+## 4. App Streamlit (`src/app.py`)
+
+- Subida: a operação `run` chama `app.main()`. O `main` detecta se está fora de
+  um runtime Streamlit (`st.runtime.exists()`) e **se relança** via
+  `streamlit run` na **porta 8500** (headless, runOnSave). Na 2ª passada
+  renderiza. Esconde o botão de Deploy.
+- Layout: formulário na **sidebar**; gráfico + métricas + backtest no corpo.
+- Dois modos de gráfico:
+  - **Comparar com real (holdout)**: prevê as últimas `horizon` velas reais.
+  - **Prever futuro**: a previsão começa **1/3 do horizonte atrás**, sobre dados
+    conhecidos (tratados como desconhecidos) → autovalida. Desenhada como
+    **uma linha contínua**: verde pontilhada (parte conhecida, comparável ao
+    real) emendando na azul tracejada (futuro de verdade), com linha vertical
+    marcando o "agora".
+- **Faixa 10–90%**: banda de incerteza colorida conforme a certeza (ver abaixo).
+- **Taxa de conversão (fee)**: slider (default 1%). Desenha a "zona morta" de
+  break-even (±custo) no gráfico; dentro dela o movimento não cobre a taxa.
+- **Grau de certeza** (do tamanho da banda × break-even):
+  - 🟢 **ALTA** — banda 10–90% inteira além do break-even (até o pior caso paga a taxa).
+  - 🟡 **MÉDIA** — a mediana cobre a taxa, mas a banda cruza a zona morta.
+  - ⚪ **BAIXA** — a mediana está dentro da zona morta (nem o cenário central paga).
+  - Veredito: `↑ ALTA · +1,4% · certeza ALTA`. Métricas incluem movimento
+    previsto, incerteza (largura da banda), retorno líquido pela mediana e
+    **pelo pior caso** (extremo da banda no lado da aposta − taxa).
+- **Backtest** sob demanda (respeita o delta selecionado).
+
+---
+
+## 5. Delta / reamostragem
+
+Ideia: manter o **mesmo número de velas** (contexto e predição), mas com
+**espaçamento maior**, para ler um período total maior/menor.
+
+- No app, o seletor **"Intervalo entre velas (delta)"** (5m…1d) reamostra o 5m
+  base via `resample_series`. Mesma contagem de velas, mais tempo coberto:
+
+  | delta | velas (de 927k) | contexto de 256 velas cobre |
+  |---|---|---|
+  | 5m (nativo) | 926.797 | ~21 h |
+  | 1h | 77.248 | ~10,7 dias |
+  | 1d | 3.225 | 256 dias |
+
+- Só faz sentido para delta **≥** o nativo (não dá pra criar velas mais finas).
+- O contexto vai até **2048** (limite do Chronos).
+
+---
+
+## 6. Fine-tuning (`src/finetune.py`, op `tune`)
+
+- Treina **apenas a head** (`output_patch_embedding`) e **congela o backbone**
+  (encoder/decoder) — preserva o pré-treino e evita esquecimento catastrófico.
+  `--full` treina o modelo inteiro (caro, sobretudo em CPU).
+- Janelas vêm só do trecho de treino (**80% inicial**, sem vazar futuro).
+- Salva em `models/chronos-btc`; o core/app passam a usá-lo automaticamente.
+- Avalia ft × base ao final e registra tudo no MLflow.
+
+**Treino multi-escala (`--strides`)**: por janela, sorteia um *stride* `k` e pega
+1 vela a cada `k` (espaçamento `k×` = reamostrar). Misturar strides treina o
+modelo em várias resoluções de tempo. `k` são múltiplos da vela do `--csv`.
+Strides grandes demais pro tamanho do treino são descartados automaticamente.
+
+Argumentos: `--csv --steps --batch --context --lr --wd --cut --strides --full --out`.
+
+```
+# melhor receita encontrada (PRELIMINAR) — só a head, contexto máximo:
+python -m src tune --csv data/btc_5m_raw.csv --steps 1000 --batch 32 \
+  --context 2048 --lr 1e-4 --wd 0.005 --cut 1.0
+# -> ft dir=50,00% MAPE=0,27% vs base dir=46,33% MAPE=0,28%
+
+# multi-escala (5m, 15m, 1h, 4h misturados sobre base 5m):
+python -m src tune --csv data/btc_5m_raw.csv --strides 1 3 12 48 \
+  --context 512 --steps 1000 --lr 1e-4 --wd 0.005 --cut 1.0
+```
+
+`--wd` = weight decay (AdamW); `--cut` = clip da norma do gradiente (`0` desliga).
+
+---
+
+## 7. MLflow e versionamento de modelos
+
+- Backend: **`sqlite:///mlflow.db`** (constante `core.TRACKING`), experimento
+  **`bitcoin-chronos`**. UI: `mlflow ui --port 5000`.
+- `tune` e `base` registram runs com métricas `ft_dir` (acurácia direcional) e
+  `ft_mape`. `undo` rankeia por `ft_dir` e restaura o artefato `model/`.
+
+### Snapshots locais (`models/`)
+
+| pasta | conteúdo |
+|---|---|
+| `chronos-btc` | **modelo ativo** (o que core/app carregam) |
+| `chronos-base` | base zero-shot |
+| `chronos-best` | melhor fine-tune |
+| `chronos-temp` | rascunho/volátil |
+
+- `save best|base|temp` copia o ativo → snapshot. `undo base|best|temp` restaura
+  o snapshot → ativo (cópia de pasta local, sem MLflow).
+- Fluxo típico: `tune` → gostou? `save best`. Vai testar algo arriscado?
+  `save temp` antes, pra voltar com `undo temp`.
+
+---
+
+## 8. Conclusões técnicas
+
+- **Direção em horizonte curto ≈ passeio aleatório** (~50% em avaliação justa
+  com muitas janelas). Números altos (61–65%) vinham de janelas de teste
+  pequenas/recentes que **não generalizam**.
+- O **fine-tuning da head NÃO supera o base de forma robusta**. A melhor receita
+  (contexto 2048, lr 1e-4) chegou a ft 50% × base 46% no 5m/300 janelas — mas
+  50% é cara-ou-coroa e a janela é curta (~25 h). **Não validado** em janela
+  grande.
+- **Sempre avaliar com `--windows` grande.** 300 janelas em 5m = só ~25 h,
+  enviesado.
+- Próximo experimento sugerido: medir a acurácia direcional do **base por
+  delta** (5m, 15m, 1h, 4h, 1d) na mesma régua, pra descobrir se há sinal em
+  alguma resolução antes de pensar em modelos especializados.
+- Sobre **modelos por delta**: provavelmente não vale agora — Chronos já é
+  multi-escala/normalizado, deltas grossos têm pouco dado (overfit), e os ganhos
+  estão dentro do ruído. Preferir um modelo multi-escala (`--strides`).
+
+---
+
+## 9. Ambiente e armadilhas
+
+- **`.venv`** (Python 3.14). Deps em `requirements.txt`: chronos-forecasting,
+  torch, pandas, numpy, requests, streamlit, plotly, mlflow.
+- **`pip` está com alias para `pip3.14` (global)** — dentro do venv o `pip`
+  solto vai pro global. Use sempre **`.venv/bin/python -m pip`**.
+- **MPS**: disponível nesta máquina. Saídas do modelo voltam no device, então o
+  core faz `.cpu().numpy()` antes de converter (no-op em CPU).
+- **Histórico de caminho**: a pasta já se chamou `AVIDA` e foi renomeada para
+  `btc`. O MLflow havia gravado `artifact_location` absoluto apontando para
+  `AVIDA`, o que quebrava o `undo`. Corrigido reescrevendo os caminhos no
+  `mlflow.db` (`AVIDA`→`btc`) e consolidando os artefatos em `btc/mlruns/`. O
+  `revert.py` tem fallback: se o download do MLflow falhar, copia do
+  `mlruns/1/<run_id>/artifacts/model` local.
+
+---
+
+## 10. Como rodar (resumo)
+
+```bash
+source .venv/bin/activate              # ou use .venv/bin/python direto
+.venv/bin/python -m pip install -r requirements.txt
+
+.venv/bin/python -m src run            # app na porta 8500
+.venv/bin/python -m src bt --csv data/btc_5m_raw.csv --windows 3000
+.venv/bin/python -m src tune --csv data/btc_5m_raw.csv --context 2048 --lr 1e-4
+.venv/bin/python -m src base --csv data/btc_5m_raw.csv --windows 300
+.venv/bin/python -m src undo --list
+```

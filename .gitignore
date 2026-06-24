@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# Dados (regeneráveis via `python -m src make`)
+data/*.csv
+
+# Pesos de modelo (grandes; base via HuggingFace, ajustados via `tune`)
+models/**/*.safetensors
+models/**/*.bin
+
+# MLflow (tracking local)
+mlflow.db
+mlruns/
+mlartifacts/
+
+# SO / editor
+.DS_Store
+.vscode/
+
+# Scratch
+*.log

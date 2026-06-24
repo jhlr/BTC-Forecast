@@ -1,0 +1,8 @@
+chronos-forecasting
+torch>=2.0
+pandas>=2.0
+numpy
+requests
+streamlit>=1.30
+plotly
+mlflow
