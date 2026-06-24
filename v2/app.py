@@ -80,6 +80,20 @@ def prever(modo, delta, context, horizon):
     return faz_forecast(serie(delta), modo, context, horizon, data.step_from_interval(delta))
 
 
+@st.cache_data(show_spinner="Calibrando banda (conformal)...")
+def conformal(delta, context, horizon):
+    """Meia-largura conformal por passo (cacheada: roda o modelo em N janelas)."""
+    return models.conformal_half(get_pipeline(), serie(delta), context=context, horizon=horizon)
+
+
+def aplica_conformal(fc, half):
+    """Substitui a banda nominal pela calibrada: mediana ± half (por passo)."""
+    fc = fc.copy()
+    fc["low"] = fc["mid"].to_numpy() - half
+    fc["high"] = fc["mid"].to_numpy() + half
+    return fc
+
+
 @st.cache_data(show_spinner=False)
 def prever_variante(nome, modo, delta, context, horizon, back):
     passo = data.step_from_interval(delta)
@@ -105,6 +119,7 @@ class Cfg:
     delta: str
     zs_extra: list
     ensemble: bool
+    conformal: bool
     custo: float
     ta: bool
     live: bool
@@ -155,6 +170,10 @@ def build_sidebar() -> Cfg:
                 "Combinar modelos (ensemble)",
                 help="linha = mediana do base + variantes (forecast combination)",
             )
+            conformal_on = st.toggle(
+                "Banda calibrada (conformal)",
+                help="ajusta a faixa pelo erro recente do modelo (cobertura ~80% real)",
+            )
             custo = (
                 st.slider(
                     "Taxa de conversão por operação (%)",
@@ -174,7 +193,20 @@ def build_sidebar() -> Cfg:
             live = st.toggle("🔴 Tempo real (Binance)")
             every = st.slider("Atualizar a cada (s)", 5, 60, 15, 5)
             st.form_submit_button("Aplicar", width="stretch")
-    return Cfg(modo, context, horizon, n_hist, delta, zs_extra, ensemble, custo, ta, live, every)
+    return Cfg(
+        modo,
+        context,
+        horizon,
+        n_hist,
+        delta,
+        zs_extra,
+        ensemble,
+        conformal_on,
+        custo,
+        ta,
+        live,
+        every,
+    )
 
 
 def compute_stats(fc, base: float, custo: float) -> Stats:
@@ -670,6 +702,9 @@ def render_ta(cfg: Cfg):
 def render_panel(cfg: Cfg):
     """Corpo do fragment: carrega dados, prevê e desenha gráfico + métricas."""
     close, fc, back = carrega_close(cfg)
+    if cfg.conformal:
+        fc = aplica_conformal(fc, conformal(cfg.delta, cfg.context, cfg.horizon))
+        st.caption("📐 Banda calibrada por conformal prediction (cobertura empírica ~80%).")
     futuro = cfg.modo == "Prever futuro"
     base = close.iloc[-1] if futuro else close.iloc[-(cfg.horizon + 1)]
     s = compute_stats(fc, base, cfg.custo)

@@ -117,6 +117,39 @@ def forecast_at(
 
 
 # --------------------------------------------------------------------------- #
+# Conformal prediction (calibração empírica da banda)
+# --------------------------------------------------------------------------- #
+def conformal_half(
+    pipe: BaseChronosPipeline,
+    close: pd.Series,
+    context: int = 256,
+    horizon: int = 12,
+    n_cal: int = 200,
+    level: float = 0.8,
+    batch: int = 64,
+) -> np.ndarray:
+    """Meia-largura conformal por passo do horizonte (split conformal).
+
+    Para `n_cal` janelas recentes, mede o resíduo |real − mediana| em cada passo
+    e devolve o quantil `level` por passo. A banda `mediana ± half` passa a ter
+    cobertura empírica ~`level` (em vez de confiar nos quantis nominais).
+    """
+    vals = close.to_numpy()
+    fim = len(vals) - horizon
+    inicio = max(context, fim - n_cal)
+    anchors = np.arange(inicio, fim)
+    res = np.empty((len(anchors), horizon))
+    for i in range(0, len(anchors), batch):
+        lote = anchors[i : i + batch]
+        ctx = [torch.tensor(vals[a - context : a], dtype=torch.float32) for a in lote]
+        q, _ = pipe.predict_quantiles(ctx, prediction_length=horizon, quantile_levels=[0.5])
+        mid = q[:, :, 0].cpu().numpy()  # (lote, horizon)
+        real = np.stack([vals[a : a + horizon] for a in lote])
+        res[i : i + len(lote)] = np.abs(real - mid)
+    return np.quantile(res, level, axis=0)  # (horizon,)
+
+
+# --------------------------------------------------------------------------- #
 # Backtest direcional (janelas deslizantes)
 # --------------------------------------------------------------------------- #
 def backtest(
