@@ -809,6 +809,20 @@ def decisao_cached(delta, horizon, context, fee, suave, suave_win):
     )
 
 
+@st.cache_data(show_spinner="📏 Validando o funil (walk-forward)...")
+def validacao_cached(delta, context, horizon, fee, suave, suave_win):
+    close = serie_proc(delta, suave, suave_win)
+    return pipeline.backtest_pipeline(
+        get_pipeline(),
+        close,
+        ohlcv(delta),
+        context=context,
+        horizon=horizon,
+        n_windows=800,
+        fee=fee or 0.001,
+    )
+
+
 def render_decisao(cfg: Cfg):
     """🎯 Decisão: veredito único + as 4 portas + dispersão dos modelos."""
     st.subheader("🎯 Decisão (funil: todos os modelos + otimizações)")
@@ -842,6 +856,28 @@ def render_decisao(cfg: Cfg):
     disp["vs agora"] = [f"{v / d.preco - 1:+.2%}" for v in d.forecasts.values()]
     st.caption("Previsão de cada modelo (H passos à frente):")
     st.dataframe(disp, hide_index=True, width="stretch")
+
+    with st.expander("📏 Validação walk-forward (o funil bate comprar-e-segurar líquido?)"):
+        r = validacao_cached(
+            cfg.delta, cfg.context, cfg.horizon, cfg.custo, cfg.suave, cfg.suave_win
+        )
+        tab = pd.DataFrame(
+            [
+                {
+                    "Estratégia": e.nome,
+                    "Retorno líquido": f"{e.retorno:+.2%}",
+                    "Acerto": f"{e.acerto:.1%}",
+                    "Trades": e.trades,
+                }
+                for e in r["estrategias"]
+            ]
+        )
+        st.dataframe(tab, hide_index=True, width="stretch")
+        st.caption(
+            f"Janela: {r['n']:,} velas Δ{cfg.delta} · funil exposto {r['exposto']:.0%} do tempo. "
+            "O valor do funil é **preservar capital** (ficar fora quando não há edge), "
+            "não bater o buy-and-hold em mercado de alta."
+        )
 
 
 def render_panel(cfg: Cfg):
