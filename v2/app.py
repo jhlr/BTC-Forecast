@@ -62,22 +62,26 @@ def ohlcv(delta: str):
     return df if delta == "5m" else data.resample_ohlcv(df, delta)
 
 
-def faz_forecast(close, modo, context, horizon, passo):
+def faz_forecast(close, modo, context, horizon, passo, log=False):
     """Previsão do modelo ativo + nº de velas conhecidas (back)."""
     if modo == "Prever futuro":
         back = max(1, round(horizon / 3))  # 1/3 cai sobre dados conhecidos
         fc = models.forecast(
-            get_pipeline(), close, context=context, horizon=horizon, back=back, passo=passo
+            get_pipeline(), close, context=context, horizon=horizon, back=back, passo=passo, log=log
         )
     else:
         back = horizon
-        fc = models.forecast_holdout(get_pipeline(), close, context=context, horizon=horizon)
+        fc = models.forecast_holdout(
+            get_pipeline(), close, context=context, horizon=horizon, log=log
+        )
     return fc, back
 
 
 @st.cache_data(show_spinner="Prevendo...")
-def prever(modo, delta, context, horizon):
-    return faz_forecast(serie(delta), modo, context, horizon, data.step_from_interval(delta))
+def prever(modo, delta, context, horizon, log):
+    return faz_forecast(
+        serie(delta), modo, context, horizon, data.step_from_interval(delta), log=log
+    )
 
 
 @st.cache_data(show_spinner="Calibrando banda (conformal)...")
@@ -117,6 +121,7 @@ class Cfg:
     horizon: int
     n_hist: int
     delta: str
+    log: bool
     zs_extra: list
     ensemble: bool
     conformal: bool
@@ -160,6 +165,10 @@ def build_sidebar() -> Cfg:
                 ["5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"],
                 help="base 5m reamostrada; maior = janela cobre mais tempo",
             )
+            log = st.toggle(
+                "Prever em log-preço",
+                help="representação log comprime extremos; compare o MAPE do holdout",
+            )
             zs_extra = st.multiselect(
                 "Sobrepor outros Chronos zero-shot",
                 [m for m in models.MODELOS_ZS if m != "bolt-small"],
@@ -199,6 +208,7 @@ def build_sidebar() -> Cfg:
         horizon,
         n_hist,
         delta,
+        log,
         zs_extra,
         ensemble,
         conformal_on,
@@ -243,7 +253,7 @@ def carrega_close(cfg: Cfg):
         except Exception as e:
             close = serie(cfg.delta)
             st.warning(f"Falha ao buscar ao vivo ({e}); usando o CSV.")
-        fc, back = faz_forecast(close, cfg.modo, cfg.context, cfg.horizon, passo)
+        fc, back = faz_forecast(close, cfg.modo, cfg.context, cfg.horizon, passo, log=cfg.log)
     else:
         close = serie(cfg.delta)
         st.caption(
@@ -251,7 +261,7 @@ def carrega_close(cfg: Cfg):
             f"{cfg.context * passo} · {close.index[0]:%d/%m %H:%M} → "
             f"{close.index[-1]:%d/%m %H:%M}"
         )
-        fc, back = prever(cfg.modo, cfg.delta, cfg.context, cfg.horizon)
+        fc, back = prever(cfg.modo, cfg.delta, cfg.context, cfg.horizon, cfg.log)
     return close, fc, back
 
 

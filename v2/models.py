@@ -60,16 +60,21 @@ def forecast(
     horizon: int = 12,
     back: int = 0,
     passo=None,
+    log: bool = False,
 ) -> pd.DataFrame:
     """Prevê `horizon` candles. Retorna low/mid/high + coluna `real`.
     `back>0` começa a previsão `back` candles antes do fim (essas caem sobre
     dados conhecidos -> autovalidação; o resto é futuro, `real`=NaN).
     `passo` define o espaçamento dos timestamps futuros; se None, infere.
+    `log=True` prevê em log-preço (exp na volta; quantis seguem monótonos).
     """
     split = len(close) - back
-    ctx = torch.tensor(close.to_numpy()[split - context : split], dtype=torch.float32)
+    vals = close.to_numpy()[split - context : split]
+    ctx = torch.tensor(np.log(vals) if log else vals, dtype=torch.float32)
     q, _ = pipe.predict_quantiles(ctx, prediction_length=horizon, quantile_levels=[0.1, 0.5, 0.9])
     q = q[0].cpu().numpy()  # (.cpu() p/ MPS/CUDA)
+    if log:
+        q = np.exp(q)
     if passo is None:
         passo = close.index[-1] - close.index[-2]
     ult = close.index[split - 1]
@@ -84,12 +89,16 @@ def forecast_holdout(
     close: pd.Series,
     context: int = 256,
     horizon: int = 12,
+    log: bool = False,
 ) -> pd.DataFrame:
     """Prevê as últimas `horizon` velas (que já temos) p/ comparar previsto x real."""
     split = len(close) - horizon
-    ctx = torch.tensor(close.to_numpy()[split - context : split], dtype=torch.float32)
+    vals = close.to_numpy()[split - context : split]
+    ctx = torch.tensor(np.log(vals) if log else vals, dtype=torch.float32)
     q, _ = pipe.predict_quantiles(ctx, prediction_length=horizon, quantile_levels=[0.1, 0.5, 0.9])
     q = q[0].cpu().numpy()
+    if log:
+        q = np.exp(q)
     return pd.DataFrame(
         {"low": q[:, 0], "mid": q[:, 1], "high": q[:, 2], "real": close.to_numpy()[split:]},
         index=close.index[split:],
