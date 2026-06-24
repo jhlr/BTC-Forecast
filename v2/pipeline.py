@@ -166,3 +166,52 @@ def decide(
         forecasts=finais,
         concordancia=concord,
     )
+
+
+def backtest_pipeline(
+    pipe,
+    close: pd.Series,
+    ohlcv_df: pd.DataFrame,
+    *,
+    context: int = 512,
+    horizon: int = 12,
+    n_windows: int = 800,
+    fee: float = 0.001,
+    vr_k: int = 8,
+) -> dict:
+    """Walk-forward do funil: o gated bate comprar-e-segurar líquido?
+
+    Proxy de velocidade: usa o modelo ativo (não o ensemble inteiro) p/ a direção
+    em cada vela, aplicando as MESMAS portas (regime, confluência técnica, custo).
+    Posição = lado do modelo só quando todas as portas passam; senão fica fora.
+    """
+    vals = close.to_numpy()
+    fim = len(vals) - 1  # precisa de t+1 p/ o retorno realizado
+    inicio = max(context, fim - n_windows)
+    ends = np.arange(inicio, fim)
+
+    preds = models.forecast_at(pipe, vals, ends, context=context, horizon=horizon)
+    move = preds / vals[ends] - 1
+    model_side = np.sign(move)
+    gate_cost = np.abs(move) > fee
+
+    tech = classic.tech_position(ohlcv_df).to_numpy()[ends]  # -1/0/1 por vela
+    regime_ok = classic.variance_ratio(close, k=vr_k).leitura != "passeio aleatório"
+    concorda = (model_side == tech) & (tech != 0)
+    side = np.where(gate_cost & concorda & regime_ok, model_side, 0.0)
+
+    # avalia SÓ na janela testada (senão o buy-and-hold soma anos e fica injusto)
+    pos_full = pd.Series(0.0, index=close.index)
+    pos_full.iloc[ends] = side
+    janela = close.iloc[inicio - 1 : fim + 1]
+    pos = pos_full.loc[janela.index]
+    ret = janela.pct_change().fillna(0)
+    ppa = classic._bars_por_ano(close.index)
+    gated = classic._avalia("Pipeline (gated)", pos, ret, fee, ppa)
+    bh = classic._avalia("Comprar e segurar", pd.Series(1.0, index=janela.index), ret, 0.0, ppa)
+    return {
+        "estrategias": [gated, bh],
+        "exposto": float(np.mean(side != 0)),  # fração do tempo posicionado
+        "regime_ok": regime_ok,
+        "n": len(ends),
+    }
