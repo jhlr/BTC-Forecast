@@ -139,13 +139,14 @@ def decide(
         )
     )
 
-    # 6. SIZING por volatilidade + stop no suporte/resistência
+    # 6. SIZING por volatility targeting (Sharpe ↑) modulado pela concordância,
+    #    + stop no suporte/resistência
     sr = patterns.support_resistance(ohlcv_df)
     passou_tudo = all(p.passou for p in portas)
     if passou_tudo:
         acao = "COMPRAR" if lado == "alta" else "VENDER"
-        # tamanho ∝ folga sobre a taxa / incerteza, modulado pela concordância
-        tamanho = float(np.clip((abs(move) - fee) / max(banda_rel, 1e-6), 0, 1) * concord)
+        vts = float(classic.vol_target_scale(close if close_raw is None else close_raw).iloc[-1])
+        tamanho = float(np.clip(vts * concord, 0, 1))
         stop = sr["suporte"] if lado == "alta" else sr["resistencia"]
     else:
         acao, tamanho, stop = "FICAR FORA", 0.0, preco
@@ -178,12 +179,14 @@ def backtest_pipeline(
     n_windows: int = 800,
     fee: float = 0.001,
     vr_k: int = 8,
+    vol_target: bool = True,
 ) -> dict:
     """Walk-forward do funil: o gated bate comprar-e-segurar líquido?
 
     Proxy de velocidade: usa o modelo ativo (não o ensemble inteiro) p/ a direção
     em cada vela, aplicando as MESMAS portas (regime, confluência técnica, custo).
     Posição = lado do modelo só quando todas as portas passam; senão fica fora.
+    `vol_target` escala a posição por volatility targeting (Sharpe ↑).
     """
     vals = close.to_numpy()
     fim = len(vals) - 1  # precisa de t+1 p/ o retorno realizado
@@ -199,6 +202,8 @@ def backtest_pipeline(
     regime_ok = classic.variance_ratio(close, k=vr_k).leitura != "passeio aleatório"
     concorda = (model_side == tech) & (tech != 0)
     side = np.where(gate_cost & concorda & regime_ok, model_side, 0.0)
+    if vol_target:
+        side = side * classic.vol_target_scale(close).to_numpy()[ends]
 
     # avalia SÓ na janela testada (senão o buy-and-hold soma anos e fica injusto)
     pos_full = pd.Series(0.0, index=close.index)

@@ -146,6 +146,26 @@ def _avalia(nome: str, pos: pd.Series, ret: pd.Series, fee: float, ppa: float) -
     )
 
 
+def realized_vol(close: pd.Series, lookback: int = 100) -> pd.Series:
+    """Volatilidade realizada (desvio-padrão dos log-retornos numa janela)."""
+    return log_returns(close).rolling(lookback).std()
+
+
+def vol_target_scale(
+    close: pd.Series, target_annual: float = 0.6, lookback: int = 100, max_lev: float = 1.0
+) -> pd.Series:
+    """Fator de posição por *volatility targeting* (Sharpe ↑): mira uma vol
+    constante. Posição ∝ vol-alvo / vol-realizada, limitada a [0, max_lev].
+
+    Em calmaria aumenta a exposição; em turbulência reduz — mantém o risco em
+    dólar estável. `target_annual` é a vol anual desejada (cripto ~0.6 = 60%).
+    """
+    bars = _bars_por_ano(close.index)
+    alvo_bar = target_annual / np.sqrt(bars)
+    rv = realized_vol(close, lookback)
+    return (alvo_bar / rv).clip(0, max_lev).fillna(0.0)
+
+
 def backtest_estrategias(df: pd.DataFrame, fee: float = 0.001) -> list[Estrategia]:
     """Compara a estratégia técnica com baselines (comprar/segurar, reversão).
 
