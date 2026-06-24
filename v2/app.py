@@ -105,10 +105,11 @@ def prever(modo, delta, context, horizon, log, metodo, win):
     return faz_forecast(close, modo, context, horizon, data.step_from_interval(delta), log=log)
 
 
-@st.cache_data(show_spinner="Calibrando banda (conformal)...")
+@st.cache_data(show_spinner="Calibrando banda (conformal adaptativo)...")
 def conformal(delta, context, horizon):
-    """Meia-largura conformal por passo (cacheada: roda o modelo em N janelas)."""
-    return models.conformal_half(get_pipeline(), serie(delta), context=context, horizon=horizon)
+    """Meia-largura por Adaptive Conformal Inference (ajusta a cobertura online;
+    corrige a sub-cobertura perigosa melhor que o split conformal estático)."""
+    return models.conformal_half_aci(get_pipeline(), serie(delta), context=context, horizon=horizon)
 
 
 def aplica_conformal(fc, half):
