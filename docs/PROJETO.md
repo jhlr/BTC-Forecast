@@ -22,45 +22,45 @@ fine-tuning opcional e versionamento de modelos via MLflow.
 - Chronos **normaliza o contexto** (tira média/escala) antes de prever — ele não
   enxerga o preço absoluto, só o formato da janela. Por isso lida razoavelmente
   com escalas/valores diferentes sem retreino.
-- Device: escolhido automaticamente em `core.pick_device()` → **MPS** (Apple
-  Silicon) > CUDA > CPU. Constante `core.DEVICE`.
+- Device: escolhido automaticamente em `models.pick_device()` → **MPS** (Apple
+  Silicon) > CUDA > CPU. Constante `models.DEVICE`.
 
 ---
 
-## 2. Estrutura — pacote `src/`
+## 2. Estrutura — pacote `v2/`
 
-É uma biblioteca importável acionada por operação: `python -m src <op> [args]`.
-O 1º argumento é sempre a operação; o resto é repassado.
+Biblioteca importável com **CLI única**: `python -m v2 <op> [args]`. Não há mais
+`main()` espalhado por módulo — o parsing vive todo em `cli.py`; cada operação é
+uma **função de biblioteca**.
 
 | Arquivo | Papel |
 |---|---|
-| `src/__main__.py` | Dispatch por operação (`match op`); importa o stack só da op chamada. |
-| `src/__init__.py` | API pública **lazy** (`from src import forecast, backtest…` sem puxar torch). |
-| `src/core.py` | Núcleo: dados, modelo, previsão, backtest. |
-| `src/app.py` | App Streamlit + Plotly. |
-| `src/finetune.py` | Fine-tuning da head (op `tune`). |
-| `src/make_data.py` | Download de candles da Binance (op `make`). |
-| `src/log_base.py` | Registra o base zero-shot no MLflow (op `base`). |
-| `src/revert.py` | Restaura modelo do MLflow ou de snapshot local (op `undo`). |
-| `src/save.py` | Salva o modelo ativo como snapshot local (op `save`). |
+| `v2/cli.py` | **Único** ponto de CLI: argparse com subcomandos → chamam as funções. |
+| `v2/__main__.py` | `python -m v2` → `cli.main()`. |
+| `v2/__init__.py` | API pública **lazy** via `__getattr__` (`from v2 import forecast, finetune…` sem puxar torch). |
+| `v2/data.py` | IO de dados, reamostragem (delta) e download da Binance. |
+| `v2/models.py` | Chronos: device, `load_pipeline`, `forecast`, `forecast_holdout`, `forecast_at`, `backtest`, `MODELO/FINETUNED/MODELOS_ZS`. |
+| `v2/training.py` | `finetune()` — parte SEMPRE do zero-shot; head-only; `--strides` multi-escala. |
+| `v2/registry.py` | Snapshots locais + MLflow num lugar só (`save_snapshot`, `restore_snapshot`, `restore_run`, `log_base`, `list_runs`, `TRACKING`, `EXPERIMENTO`). |
+| `v2/app.py` | App Streamlit + Plotly. |
 
-Cada submódulo expõe `main(argv=None)` e tem guarda `if __name__ == "__main__"`.
+`import v2` é leve: só carrega torch/chronos ao acessar um nome de `models`/`training`.
 
 ### Operações (CLI)
 
 ```
-python -m src run                 # app Streamlit (sobe via st_init na porta 8500)
-python -m src tune [args]         # fine-tuning -> models/chronos-btc
-python -m src make [args]         # baixa candles da Binance -> data/
-python -m src bt [args]           # backtest direcional do modelo ativo
-python -m src base [args]         # registra o Chronos base no MLflow
-python -m src undo                # restaura a melhor run do MLflow (por ft_dir)
-python -m src undo base|best|temp # restaura snapshot local models/chronos-<nome>
-python -m src undo --list         # só mostra o ranking do MLflow
-python -m src save best|base|temp # salva o ativo (chronos-btc) -> models/chronos-<nome>
+python -m v2 run                 # app Streamlit (sobe via st_init na porta 8500)
+python -m v2 tune [args]         # fine-tuning -> models/chronos-btc
+python -m v2 make [args]         # baixa candles da Binance -> data/
+python -m v2 bt [args]           # backtest direcional do modelo ativo
+python -m v2 base [args]         # registra o Chronos base no MLflow
+python -m v2 undo                # restaura a melhor run do MLflow (por ft_dir)
+python -m v2 undo base|best|temp # restaura snapshot local models/chronos-<nome>
+python -m v2 undo --list         # só mostra o ranking do MLflow
+python -m v2 save best|base|temp # salva o ativo (chronos-btc) -> models/chronos-<nome>
 ```
 
-### Funções do núcleo (`src/core.py`)
+### Funções principais (`v2/data.py` + `v2/models.py`)
 
 - `load_series(path)` → série de fechamento indexada por tempo.
 - `load_pipeline(model=None)` → carrega o Chronos (usa `models/chronos-btc` se
@@ -96,13 +96,13 @@ python -m src save best|base|temp # salva o ativo (chronos-btc) -> models/chrono
 
 Gerar dados:
 ```
-python -m src make --interval 5m --start 2017-08-17    # desde o início, em 5m
-python -m src make --interval 1h --days 365            # último ano em 1h
+python -m v2 make --interval 5m --start 2017-08-17    # desde o início, em 5m
+python -m v2 make --interval 1h --days 365            # último ano em 1h
 ```
 
 ---
 
-## 4. App Streamlit (`src/app.py`)
+## 4. App Streamlit (`v2/app.py`)
 
 - Subida: a operação `run` chama `app.main()`. O `main` detecta se está fora de
   um runtime Streamlit (`st.runtime.exists()`) e **se relança** via
@@ -149,13 +149,13 @@ Ideia: manter o **mesmo número de velas** (contexto e predição), mas com
 
 ---
 
-## 6. Fine-tuning (`src/finetune.py`, op `tune`)
+## 6. Fine-tuning (`v2/training.py`, op `tune`)
 
 - Treina **apenas a head** (`output_patch_embedding`) e **congela o backbone**
   (encoder/decoder) — preserva o pré-treino e evita esquecimento catastrófico.
   `--full` treina o modelo inteiro (caro, sobretudo em CPU).
 - Janelas vêm só do trecho de treino (**80% inicial**, sem vazar futuro).
-- Salva em `models/chronos-btc`; o core/app passam a usá-lo automaticamente.
+- Salva em `models/chronos-btc`; o models/app passam a usá-lo automaticamente.
 - Avalia ft × base ao final e registra tudo no MLflow.
 
 **Treino multi-escala (`--strides`)**: por janela, sorteia um *stride* `k` e pega
@@ -167,12 +167,12 @@ Argumentos: `--csv --steps --batch --context --lr --wd --cut --strides --full --
 
 ```
 # melhor receita encontrada (PRELIMINAR) — só a head, contexto máximo:
-python -m src tune --csv data/btc_5m_raw.csv --steps 1000 --batch 32 \
+python -m v2 tune --csv data/btc_5m_raw.csv --steps 1000 --batch 32 \
   --context 2048 --lr 1e-4 --wd 0.005 --cut 1.0
 # -> ft dir=50,00% MAPE=0,27% vs base dir=46,33% MAPE=0,28%
 
 # multi-escala (5m, 15m, 1h, 4h misturados sobre base 5m):
-python -m src tune --csv data/btc_5m_raw.csv --strides 1 3 12 48 \
+python -m v2 tune --csv data/btc_5m_raw.csv --strides 1 3 12 48 \
   --context 512 --steps 1000 --lr 1e-4 --wd 0.005 --cut 1.0
 ```
 
@@ -246,9 +246,9 @@ python -m src tune --csv data/btc_5m_raw.csv --strides 1 3 12 48 \
 source .venv/bin/activate              # ou use .venv/bin/python direto
 .venv/bin/python -m pip install -r requirements.txt
 
-.venv/bin/python -m src run            # app na porta 8500
-.venv/bin/python -m src bt --csv data/btc_5m_raw.csv --windows 3000
-.venv/bin/python -m src tune --csv data/btc_5m_raw.csv --context 2048 --lr 1e-4
-.venv/bin/python -m src base --csv data/btc_5m_raw.csv --windows 300
-.venv/bin/python -m src undo --list
+.venv/bin/python -m v2 run            # app na porta 8500
+.venv/bin/python -m v2 bt --csv data/btc_5m_raw.csv --windows 3000
+.venv/bin/python -m v2 tune --csv data/btc_5m_raw.csv --context 2048 --lr 1e-4
+.venv/bin/python -m v2 base --csv data/btc_5m_raw.csv --windows 300
+.venv/bin/python -m v2 undo --list
 ```

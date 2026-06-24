@@ -16,40 +16,47 @@ versionamento de modelos via MLflow.
 
 Python 3.14, MPS (Apple Silicon) usado automaticamente quando disponível.
 
-## Uso
+## Uso (CLI)
 
-O 1º argumento é sempre a operação:
+O 1º argumento é a operação:
 
 ```bash
-python -m src run                 # app Streamlit (porta 8500)
-python -m src make --interval 5m --start 2017-08-17   # baixa candles da Binance
-python -m src tune --csv data/btc_5m_raw.csv --context 2048 --lr 1e-4   # fine-tuning
-python -m src bt --csv data/btc_5m_raw.csv --windows 3000   # backtest direcional
-python -m src base --csv data/btc_5m_raw.csv              # registra o base no MLflow
-python -m src undo [base|best|temp] [--list]              # restaura modelo
-python -m src save [best|base|temp]                       # salva snapshot do ativo
+python -m v2 run                  # app Streamlit (porta 8500)
+python -m v2 make --interval 5m --start 2017-08-17   # baixa candles da Binance
+python -m v2 tune --csv data/btc_5m_raw.csv --context 2048 --lr 1e-4   # fine-tuning
+python -m v2 bt --csv data/btc_5m_raw.csv --windows 3000   # backtest direcional
+python -m v2 base --csv data/btc_5m_raw.csv              # registra o base no MLflow
+python -m v2 undo [base|best|temp] [--list]              # restaura modelo
+python -m v2 save [best|base|temp]                       # salva snapshot do ativo
 ```
 
-Também é importável como biblioteca:
+## Uso como biblioteca
 
 ```python
-from src import load_series, load_pipeline, forecast
+from v2.data import load_series
+from v2.models import load_pipeline, forecast
 close = load_series("data/btc_5m_raw.csv")
 fc = forecast(load_pipeline(), close, context=256, horizon=12)
 ```
 
+Importe direto dos submódulos. `from v2.data import ...` é leve (pandas/requests);
+o torch/chronos só carregam ao importar `v2.models`/`v2.training`.
+
 ## Estrutura
 
 ```
-src/        pacote: __main__ (dispatch), core, app, finetune, make_data,
-            log_base, revert, save
-data/       CSVs de candles (base 5m; granularidades maiores via reamostragem)
-models/     chronos-btc (ativo) · chronos-base · chronos-best · chronos-temp
-mlflow.db   tracking do MLflow (experimento bitcoin-chronos)
-docs/       PROJETO.md — documentação completa
+v2/
+  __init__.py   API pública (lazy)            cli.py       parsing único (subcomandos)
+  data.py       IO / Binance / reamostragem   __main__.py  python -m v2 -> cli
+  models.py     Chronos: load/forecast/backtest
+  training.py   finetune (parte do zero-shot)
+  registry.py   snapshots locais + MLflow
+  app.py        Streamlit + Plotly
+data/    CSVs (base 5m; deltas via reamostragem)
+models/  chronos-btc (ativo) · chronos-base · chronos-best · chronos-temp
+docs/    PROJETO.md — documentação completa
 ```
 
 ## Documentação
 
-Visão completa (modelo, app, delta/reamostragem, multi-escala, MLflow,
-conclusões técnicas e armadilhas): **[docs/PROJETO.md](docs/PROJETO.md)**.
+Visão completa: **[docs/PROJETO.md](docs/PROJETO.md)**.
