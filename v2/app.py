@@ -19,7 +19,7 @@ from plotly.subplots import make_subplots
 # streamlit roda este arquivo pelo caminho: adiciona a raiz do projeto ao path
 # para `import v2` funcionar, então importa os módulos do pacote.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from v2 import data, models, patterns  # noqa: E402
+from v2 import classic, data, models, patterns  # noqa: E402
 
 CSV = "data/btc_5m_raw.csv"  # base única; deltas saem por reamostragem
 PALETA = ["#ab47bc", "#26c6da", "#ec407a", "#66bb6a", "#ffa726"]
@@ -499,6 +499,56 @@ def draw_ta_chart(cfg: Cfg, df, velas):
     st.plotly_chart(fig, width="stretch", key="ta_chart")
 
 
+@st.cache_data(show_spinner=False)
+def diagnostico(delta: str, k: int):
+    """VR + ACF da série inteira do delta (cacheado: estatística é cara)."""
+    s = serie(delta)
+    return classic.variance_ratio(s, k=k), classic.acf(s), classic.acf_conf(s)
+
+
+def draw_acf(a, conf: float):
+    """Correlograma dos retornos com a banda de ruído branco (±1.96/√n)."""
+    fig = go.Figure()
+    fig.add_trace(go.Bar(x=list(a.index), y=list(a.values), marker_color="#42a5f5", name="ACF"))
+    for y in (conf, -conf):
+        fig.add_hline(y=y, line=dict(color="#ef5350", width=0.7, dash="dot"))
+    fig.update_layout(
+        height=220,
+        margin=dict(t=10, b=10),
+        xaxis_title="atraso (velas)",
+        yaxis_title="autocorr. dos retornos",
+        showlegend=False,
+        uirevision="acf",
+    )
+    st.plotly_chart(fig, width="stretch", key="acf_chart")
+
+
+def render_diagnostico(cfg: Cfg):
+    """C — diagnóstico de previsibilidade: tendência x reversão x passeio aleatório."""
+    st.markdown("**Diagnóstico de previsibilidade** (Lo–MacKinlay + ACF)")
+    vr, a, conf = diagnostico(cfg.delta, k=8)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Razão de variâncias (k=8)", f"{vr.vr:.3f}", help="VR>1 tendência · VR<1 reversão")
+    c2.metric("Significância (p)", f"{vr.p:.3f}", "significativo" if vr.p < 0.05 else "não signif.")
+    c3.metric("Regime", vr.leitura, delta_color="off")
+    if vr.leitura == "reversão à média":
+        st.caption(
+            "↩️ Curto prazo reverte: padrões de **reversão** (martelo/engolfo no suporte, "
+            "RSI<30, preço fora da Bollinger) tendem a valer mais que seguir tendência."
+        )
+    elif vr.leitura == "tendência (momentum)":
+        st.caption(
+            "📈 Há momentum: padrões de **continuação** (cruz. de EMA, MACD, rompimento) "
+            "tendem a valer mais que apostar em reversão."
+        )
+    else:
+        st.caption(
+            "🎲 Indistinguível de passeio aleatório neste delta — os padrões têm pouca "
+            "vantagem estatística; trate os sinais com ceticismo."
+        )
+    draw_acf(a, conf)
+
+
 def render_ta(cfg: Cfg):
     """Seção de análise técnica: gráfico, sinais e placar de viés (day-trade)."""
     st.subheader("📊 Análise técnica (day-trade)")
@@ -525,6 +575,9 @@ def render_ta(cfg: Cfg):
     g1.metric("Resistência próxima", f"${sr['resistencia']:,.0f}")
     g2.metric("Preço atual", f"${sr['preco']:,.0f}")
     g3.metric("Suporte próximo", f"${sr['suporte']:,.0f}")
+
+    st.divider()
+    render_diagnostico(cfg)
 
     ult = velas.iloc[-8:][::-1] if len(velas) else velas
     if len(ult):
