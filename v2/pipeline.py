@@ -96,11 +96,14 @@ def decide(
     tem_sinal = vr.leitura != "passeio aleatório"
     portas.append(Porta("Regime", tem_sinal, f"{vr.leitura} (VR={vr.vr:.3f}, p={vr.p:.3f})"))
 
-    # 2. ENSEMBLE — todos os modelos
+    # 2. ENSEMBLE — todos os modelos (mediana do ponto + banda por Vincentization)
     finais: dict[str, float] = {}
+    los, his = [], []
     for nome, fc in forecasters.items():
         prev = models.forecast(fc, close, context=context, horizon=horizon)
         finais[nome] = float(prev["mid"].iloc[-1])
+        los.append(float(prev["low"].iloc[-1]))
+        his.append(float(prev["high"].iloc[-1]))
     vals = np.array(list(finais.values()))
     ens = float(np.median(vals))
     move = ens / preco - 1
@@ -116,12 +119,15 @@ def decide(
         )
     )
 
-    # 3. CONFORMAL — incerteza calibrada (vira o sizing)
+    # 3. INCERTEZA — a MAIOR entre a banda conformal (calibrada) e a discordância
+    #    entre modelos (banda combinada por Vincentization). Modelos divergindo
+    #    -> banda larga -> posição menor.
+    ens_half = (np.mean(his) - np.mean(los)) / 2 if los else 0.0
     if conformal_half is not None and len(conformal_half):
-        half = float(conformal_half[min(horizon, len(conformal_half)) - 1])
+        conf_half = float(conformal_half[min(horizon, len(conformal_half)) - 1])
     else:
-        half = float(np.std(vals)) if len(vals) > 1 else preco * 0.01
-    banda_rel = half / preco
+        conf_half = float(np.std(vals)) if len(vals) > 1 else preco * 0.01
+    banda_rel = max(conf_half, ens_half) / preco
 
     # 4. CONFLUÊNCIA TÉCNICA — ponderada pelo regime
     _, tbias = _tech_bias(ohlcv_df, vr.leitura)
@@ -146,7 +152,9 @@ def decide(
     if passou_tudo:
         acao = "COMPRAR" if lado == "alta" else "VENDER"
         vts = float(classic.vol_target_scale(close if close_raw is None else close_raw).iloc[-1])
-        tamanho = float(np.clip(vts * concord, 0, 1))
+        # incerteza encolhe a posição: quanto o movimento domina a banda
+        domina = float(np.clip(abs(move) / max(banda_rel, 1e-6), 0, 1))
+        tamanho = float(np.clip(vts * concord * domina, 0, 1))
         stop = sr["suporte"] if lado == "alta" else sr["resistencia"]
     else:
         acao, tamanho, stop = "FICAR FORA", 0.0, preco
