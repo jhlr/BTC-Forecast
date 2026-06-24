@@ -1,0 +1,221 @@
+"""
+Outros foundation models zero-shot, com a MESMA interface do Chronos.
+
+Cada adaptador expõe `predict_quantiles(context, prediction_length, quantile_levels)`
+devolvendo um tensor (1, horizon, n_quantis) — então entra direto em
+`models.forecast`, no overlay e no ensemble do app, sem tratar caso a caso.
+
+Nenhum treina do zero: todos são pré-treinados (TimesFM/Google, Moirai/Salesforce,
+Lag-Llama, TTM/IBM). Rodam em CPU (overlay não é crítico em latência e o suporte
+a MPS varia entre eles).
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import torch
+
+DEVICE = "cpu"
+CTX_CAP = 512  # contexto máx. p/ estes modelos (suficiente p/ comparar no gráfico)
+
+# nome público -> identificador no HuggingFace
+FOUND_REPOS = {
+    "timesfm": "google/timesfm-2.5-200m-pytorch",
+    "moirai": "Salesforce/moirai-1.1-R-small",
+    "lag-llama": "time-series-foundation-models/Lag-Llama",
+    "ttm": "ibm-granite/granite-timeseries-ttm-r2",
+}
+
+
+def _fit_context(vals: np.ndarray, n: int) -> np.ndarray:
+    """Últimos `n` pontos (preenche à esquerda com o 1º se faltar histórico)."""
+    v = np.asarray(vals, dtype=np.float32).ravel()
+    if len(v) >= n:
+        return v[-n:]
+    return np.concatenate([np.full(n - len(v), v[0], dtype=np.float32), v])
+
+
+def _as_out(q_hxq: np.ndarray):
+    """(horizon, n_quantis) -> (quantis, média) como `Chronos.predict_quantiles`.
+
+    Os chamadores fazem `q, _ = predict_quantiles(...)`; devolvemos a 2ª posição
+    (média) como None pois não é usada.
+    """
+    out = torch.tensor(np.asarray(q_hxq, dtype=np.float32)).unsqueeze(0)
+    return out, None
+
+
+# --------------------------------------------------------------------------- #
+# TimesFM 2.5 (Google) — quantis nativos (deciles)
+# --------------------------------------------------------------------------- #
+class _TimesFM:
+    def __init__(self, max_context: int, max_horizon: int):
+        import timesfm
+
+        self.h_max = max_horizon
+        self.m = timesfm.TimesFM_2p5_200M_torch.from_pretrained(FOUND_REPOS["timesfm"])
+        self.m.compile(
+            timesfm.ForecastConfig(
+                max_context=max_context,
+                max_horizon=max_horizon,
+                normalize_inputs=True,
+                use_continuous_quantile_head=True,
+                fix_quantile_crossing=True,
+            )
+        )
+
+    def predict_quantiles(self, context, prediction_length, quantile_levels):
+        h = min(prediction_length, self.h_max)
+        ctx = _fit_context(_to_np(context), CTX_CAP)
+        _, quant = self.m.forecast(horizon=h, inputs=[ctx])  # (1, h, 10): col0=média
+        quant = np.asarray(quant)[0]  # (h, 10)
+        cols = [int(np.clip(round(q * 10), 1, 9)) for q in quantile_levels]
+        return _as_out(quant[:, cols])
+
+
+# --------------------------------------------------------------------------- #
+# Moirai 1.1-R (Salesforce) — probabilístico por amostragem
+# --------------------------------------------------------------------------- #
+class _Moirai:
+    def __init__(self, context_length: int, prediction_length: int):
+        from uni2ts.model.moirai import MoiraiForecast, MoiraiModule
+
+        self.c = min(context_length, CTX_CAP)
+        self.h = prediction_length
+        module = MoiraiModule.from_pretrained(FOUND_REPOS["moirai"])
+        self.m = MoiraiForecast(
+            module=module,
+            prediction_length=prediction_length,
+            context_length=self.c,
+            patch_size=32,
+            num_samples=100,
+            target_dim=1,
+            feat_dynamic_real_dim=0,
+            past_feat_dynamic_real_dim=0,
+        )
+
+    def predict_quantiles(self, context, prediction_length, quantile_levels):
+        ctx = _fit_context(_to_np(context), self.c)
+        pt = torch.tensor(ctx).reshape(1, self.c, 1)
+        obs = torch.ones(1, self.c, 1, dtype=torch.bool)
+        pad = torch.zeros(1, self.c, dtype=torch.bool)
+        with torch.no_grad():
+            samples = self.m(past_target=pt, past_observed_target=obs, past_is_pad=pad)
+        arr = samples[0].numpy()  # (num_samples, h)
+        q = np.quantile(arr, quantile_levels, axis=0)  # (n_q, h)
+        return _as_out(q.T[:prediction_length])
+
+
+# --------------------------------------------------------------------------- #
+# Lag-Llama — probabilístico via gluonts
+# --------------------------------------------------------------------------- #
+class _full_load:
+    """torch>=2.6 usa weights_only=True por padrão; o checkpoint do Lag-Llama
+    (oficial, do HF) guarda hiperparâmetros não-tensores. Restaura o load
+    completo só dentro deste bloco."""
+
+    def __enter__(self):
+        self.orig = torch.load
+        torch.load = lambda *a, **k: self.orig(*a, **{**k, "weights_only": False})
+
+    def __exit__(self, *exc):
+        torch.load = self.orig
+
+
+def _patch_gluonts_freq():
+    """Compat gluonts 0.14 × pandas 2: o pandas passou a nomear os offsets de
+    hora/minuto/segundo como 'h'/'min'/'s'; o gluonts ainda compara com os nomes
+    antigos 'H'/'T'/'S'. Normaliza a saída de `norm_freq_str` para os antigos.
+    """
+    import gluonts.time_feature.lag as lag
+
+    if getattr(lag, "_btc_freq_patched", False):
+        return
+    orig = lag.norm_freq_str
+    # pandas 2.2 renomeou os offsets; mapeia de volta aos nomes que o gluonts espera
+    antigos = {"h": "H", "min": "T", "s": "S", "ME": "M", "QE": "Q", "YE": "A"}
+    lag.norm_freq_str = lambda f: antigos.get(orig(f), orig(f))
+    lag._btc_freq_patched = True
+
+
+class _LagLlama:
+    def __init__(self, context_length: int, prediction_length: int, freq: str):
+        from huggingface_hub import hf_hub_download
+        from lag_llama.gluon.estimator import LagLlamaEstimator
+
+        _patch_gluonts_freq()
+        self.c = min(context_length, CTX_CAP)
+        self.h = prediction_length
+        self.freq = freq
+        ckpt = hf_hub_download(FOUND_REPOS["lag-llama"], "lag-llama.ckpt")
+        with _full_load():
+            ea = torch.load(ckpt, map_location=DEVICE)["hyper_parameters"]["model_kwargs"]
+            est = LagLlamaEstimator(
+                ckpt_path=ckpt,
+                prediction_length=prediction_length,
+                context_length=self.c,
+                input_size=ea["input_size"],
+                n_layer=ea["n_layer"],
+                n_embd_per_head=ea["n_embd_per_head"],
+                n_head=ea["n_head"],
+                scaling=ea["scaling"],
+                time_feat=ea["time_feat"],
+                nonnegative_pred_samples=True,
+                num_parallel_samples=100,
+                batch_size=1,
+                device=torch.device(DEVICE),
+            )
+            self.predictor = est.create_predictor(
+                est.create_transformation(), est.create_lightning_module()
+            )
+
+    def predict_quantiles(self, context, prediction_length, quantile_levels):
+        import pandas as pd
+        from gluonts.dataset.pandas import PandasDataset
+
+        ctx = _fit_context(_to_np(context), self.c)
+        idx = pd.date_range("2020-01-01", periods=len(ctx), freq=self.freq)
+        ds = PandasDataset(pd.DataFrame({"target": ctx}, index=idx), target="target")
+        fc = next(iter(self.predictor.predict(ds, num_samples=100)))
+        q = np.quantile(fc.samples, quantile_levels, axis=0)  # (n_q, h)
+        return _as_out(q.T[:prediction_length])
+
+
+# --------------------------------------------------------------------------- #
+# TTM r2 (IBM) — ponto determinístico (banda degenerada)
+# --------------------------------------------------------------------------- #
+class _TTM:
+    def __init__(self):
+        from tsfm_public.models.tinytimemixer import TinyTimeMixerForPrediction
+
+        self.m = TinyTimeMixerForPrediction.from_pretrained(FOUND_REPOS["ttm"]).to(DEVICE)
+        self.c = self.m.config.context_length  # 512
+        self.h = self.m.config.prediction_length  # 96
+
+    def predict_quantiles(self, context, prediction_length, quantile_levels):
+        ctx = _fit_context(_to_np(context), self.c)
+        x = torch.tensor(ctx).reshape(1, self.c, 1).to(DEVICE)
+        with torch.no_grad():
+            pred = self.m(past_values=x).prediction_outputs[0, :, 0].cpu().numpy()
+        pred = pred[:prediction_length]  # determinístico: banda = mesmo valor
+        return _as_out(np.repeat(pred[:, None], len(quantile_levels), axis=1))
+
+
+def _to_np(context) -> np.ndarray:
+    """Aceita tensor/array/lista 1D e devolve numpy float32."""
+    if isinstance(context, torch.Tensor):
+        return context.detach().cpu().numpy()
+    return np.asarray(context, dtype=np.float32)
+
+
+def load(nome: str, context: int, horizon: int, freq: str = "h"):
+    """Carrega o adaptador do foundation model `nome` (mesma interface do Chronos)."""
+    if nome == "timesfm":
+        return _TimesFM(max_context=min(context, CTX_CAP), max_horizon=horizon)
+    if nome == "moirai":
+        return _Moirai(context_length=context, prediction_length=horizon)
+    if nome == "lag-llama":
+        return _LagLlama(context_length=context, prediction_length=horizon, freq=freq)
+    if nome == "ttm":
+        return _TTM()
+    raise ValueError(f"foundation model desconhecido: {nome}. Use {list(FOUND_REPOS)}")

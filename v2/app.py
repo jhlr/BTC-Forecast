@@ -20,7 +20,7 @@ from plotly.subplots import make_subplots
 # streamlit roda este arquivo pelo caminho: adiciona a raiz do projeto ao path
 # para `import v2` funcionar, então importa os módulos do pacote.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from v2 import classic, data, denoise, models, patterns  # noqa: E402
+from v2 import classic, data, denoise, foundation, models, patterns  # noqa: E402
 
 CSV = "data/btc_5m_raw.csv"  # base única; deltas saem por reamostragem
 PALETA = ["#ab47bc", "#26c6da", "#ec407a", "#66bb6a", "#ffa726"]
@@ -38,6 +38,22 @@ def get_pipeline():
 @st.cache_resource(show_spinner="Carregando modelo zero-shot...")
 def get_pipeline_id(model_id: str):
     return models.load_pipeline(model_id)
+
+
+@st.cache_resource(show_spinner="Carregando foundation model (1ª vez baixa)...")
+def get_foundation(nome: str, context: int, horizon: int, freq: str):
+    return foundation.load(nome, context, horizon, freq)
+
+
+# outros modelos sobreponíveis: variantes Chronos + foundation models
+OUTROS_MODELOS = [m for m in models.MODELOS_ZS if m != "bolt-small"] + list(foundation.FOUND_REPOS)
+
+
+def pipeline_de(nome: str, context: int, horizon: int, delta: str):
+    """Devolve o pipeline/adaptador do modelo `nome` (Chronos ou foundation)."""
+    if nome in models.MODELOS_ZS:
+        return get_pipeline_id(models.MODELOS_ZS[nome])
+    return get_foundation(nome, context, horizon, data.freq_from_interval(delta))
 
 
 @st.cache_data(show_spinner="Lendo CSV...")
@@ -103,11 +119,11 @@ def aplica_conformal(fc, half):
     return fc
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner="Prevendo variante...")
 def prever_variante(nome, modo, delta, context, horizon, back):
     passo = data.step_from_interval(delta)
     return models.forecast(
-        get_pipeline_id(models.MODELOS_ZS[nome]),
+        pipeline_de(nome, context, horizon, delta),
         serie(delta),
         context=context,
         horizon=horizon,
@@ -202,10 +218,11 @@ def build_sidebar() -> Cfg:
 
             with st.expander("🤖 Modelos & banda"):
                 zs_extra = st.multiselect(
-                    "Sobrepor outros Chronos zero-shot",
-                    [m for m in models.MODELOS_ZS if m != "bolt-small"],
-                    max_selections=2,
-                    help="máx. 2 — cada uma carrega um modelo na memória",
+                    "Sobrepor outros modelos (Chronos + foundation)",
+                    OUTROS_MODELOS,
+                    max_selections=3,
+                    help="máx. 3 — Chronos (rápido) e foundation models "
+                    "(timesfm/moirai/lag-llama/ttm; baixam na 1ª vez, rodam em CPU)",
                 )
                 ensemble = st.toggle(
                     "Combinar modelos (ensemble)",
@@ -380,10 +397,10 @@ def draw_chart(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
         )
 
     mids = [fc["mid"]]  # base + variantes, p/ o ensemble (mediana)
-    for i, nome in enumerate(cfg.zs_extra):  # variantes zero-shot (uma linha cada)
+    for i, nome in enumerate(cfg.zs_extra):  # outros modelos (uma linha cada)
         if cfg.live:
             mid = models.forecast(
-                get_pipeline_id(models.MODELOS_ZS[nome]),
+                pipeline_de(nome, cfg.context, cfg.horizon, cfg.delta),
                 close,
                 context=cfg.context,
                 horizon=cfg.horizon,
@@ -397,7 +414,7 @@ def draw_chart(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
             go.Scatter(
                 x=[ax] + list(mid.index),
                 y=[ay] + list(mid.values),
-                name=f"Chronos {nome}",
+                name=nome if nome in foundation.FOUND_REPOS else f"Chronos {nome}",
                 line=dict(color=PALETA[i % len(PALETA)], width=2, dash="dot"),
             )
         )
