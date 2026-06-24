@@ -14,11 +14,12 @@ from datetime import datetime
 
 import plotly.graph_objects as go
 import streamlit as st
+from plotly.subplots import make_subplots
 
 # streamlit roda este arquivo pelo caminho: adiciona a raiz do projeto ao path
 # para `import v2` funcionar, então importa os módulos do pacote.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from v2 import data, models  # noqa: E402
+from v2 import data, models, patterns  # noqa: E402
 
 CSV = "data/btc_5m_raw.csv"  # base única; deltas saem por reamostragem
 PALETA = ["#ab47bc", "#26c6da", "#ec407a", "#66bb6a", "#ffa726"]
@@ -43,10 +44,21 @@ def get_series(path: str):
     return data.load_series(path)
 
 
+@st.cache_data(show_spinner="Lendo OHLCV...")
+def get_ohlcv(path: str):
+    return data.load_ohlcv(path)
+
+
 @st.cache_data(show_spinner=False)
 def serie(delta: str):
     s = get_series(CSV)
     return s if delta == "5m" else data.resample_series(s, delta)
+
+
+@st.cache_data(show_spinner=False)
+def ohlcv(delta: str):
+    df = get_ohlcv(CSV)
+    return df if delta == "5m" else data.resample_ohlcv(df, delta)
 
 
 def faz_forecast(close, modo, context, horizon, passo):
@@ -92,6 +104,7 @@ class Cfg:
     delta: str
     zs_extra: list
     custo: float
+    ta: bool
     live: bool
     every: int
 
@@ -147,10 +160,15 @@ def build_sidebar() -> Cfg:
                 )
                 / 100
             )
+            ta = st.toggle(
+                "📊 Análise técnica (day-trade)",
+                value=True,
+                help="candlestick + RSI/MACD + padrões e placar de viés",
+            )
             live = st.toggle("🔴 Tempo real (Binance)")
             every = st.slider("Atualizar a cada (s)", 5, 60, 15, 5)
             st.form_submit_button("Aplicar", width="stretch")
-    return Cfg(modo, context, horizon, n_hist, delta, zs_extra, custo, live, every)
+    return Cfg(modo, context, horizon, n_hist, delta, zs_extra, custo, ta, live, every)
 
 
 def compute_stats(fc, base: float, custo: float) -> Stats:
@@ -363,6 +381,161 @@ def draw_metrics(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
     )
 
 
+def draw_ta_chart(cfg: Cfg, df, velas):
+    """Candlestick + EMAs/Bollinger + marcadores de padrões, RSI e MACD."""
+    close = df["close"]
+    bb = patterns.bollinger(close)
+    m = patterns.macd(close)
+    r = patterns.rsi(close)
+    ef, es = patterns.ema(close, 9), patterns.ema(close, 21)
+
+    fig = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        row_heights=[0.6, 0.2, 0.2],
+        vertical_spacing=0.03,
+        subplot_titles=("Preço · candles + médias + Bollinger", "RSI (14)", "MACD"),
+    )
+    fig.add_trace(
+        go.Candlestick(
+            x=df.index,
+            open=df["open"],
+            high=df["high"],
+            low=df["low"],
+            close=close,
+            name="OHLC",
+            increasing_line_color="#26a69a",
+            decreasing_line_color="#ef5350",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=df.index, y=ef, name="EMA 9", line=dict(color="#42a5f5", width=1)),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=df.index, y=es, name="EMA 21", line=dict(color="#ab47bc", width=1)),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=df.index, y=bb["alta"], name="Bollinger", line=dict(color="#90a4ae", width=0.7)
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=df.index,
+            y=bb["baixa"],
+            name="Bollinger",
+            line=dict(color="#90a4ae", width=0.7),
+            fill="tonexty",
+            fillcolor="rgba(144,164,174,0.08)",
+            showlegend=False,
+        ),
+        row=1,
+        col=1,
+    )
+
+    for vies, cor, simbolo, lado in (
+        ("alta", "#26a69a", "triangle-up", "low"),
+        ("baixa", "#ef5350", "triangle-down", "high"),
+    ):
+        marc = velas[velas["vies"] == vies]
+        if len(marc):
+            y = df[lado].reindex(marc.index) * (0.999 if lado == "low" else 1.001)
+            fig.add_trace(
+                go.Scatter(
+                    x=marc.index,
+                    y=y,
+                    mode="markers",
+                    name=f"Padrão {vies}",
+                    marker=dict(symbol=simbolo, size=11, color=cor),
+                    text=marc["nome"],
+                    hovertemplate="%{text}<extra></extra>",
+                ),
+                row=1,
+                col=1,
+            )
+
+    fig.add_trace(
+        go.Scatter(x=df.index, y=r, name="RSI", line=dict(color="#ffa726", width=1)), row=2, col=1
+    )
+    fig.add_hline(y=70, line=dict(color="#ef5350", width=0.7, dash="dot"), row=2, col=1)
+    fig.add_hline(y=30, line=dict(color="#26a69a", width=0.7, dash="dot"), row=2, col=1)
+
+    fig.add_trace(
+        go.Bar(
+            x=df.index,
+            y=m["hist"],
+            name="Histograma",
+            marker_color=["#26a69a" if v >= 0 else "#ef5350" for v in m["hist"]],
+        ),
+        row=3,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=df.index, y=m["macd"], name="MACD", line=dict(color="#42a5f5", width=1)),
+        row=3,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=df.index, y=m["sinal"], name="Sinal", line=dict(color="#ab47bc", width=1)),
+        row=3,
+        col=1,
+    )
+    fig.update_layout(
+        height=620,
+        margin=dict(t=30, b=10),
+        xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h", y=1.04, x=0),
+        uirevision="ta",
+    )
+    st.plotly_chart(fig, width="stretch", key="ta_chart")
+
+
+def render_ta(cfg: Cfg):
+    """Seção de análise técnica: gráfico, sinais e placar de viés (day-trade)."""
+    st.subheader("📊 Análise técnica (day-trade)")
+    df = ohlcv(cfg.delta).iloc[-cfg.n_hist :]
+    velas = patterns.detect_candles(df)
+    sinais = patterns.read_signals(df)
+    v = patterns.verdict(sinais)
+    sr = patterns.support_resistance(df)
+
+    draw_ta_chart(cfg, df, velas)
+
+    cols = st.columns(len(sinais) + 1)
+    cols[0].metric(
+        "Viés técnico",
+        v["vies"],
+        f"{v['alta']}↑ / {v['baixa']}↓",
+        delta_color="off",
+    )
+    for col, sig in zip(cols[1:], sinais):
+        seta = {"alta": "↑", "baixa": "↓", "neutro": "•"}[sig.vies]
+        col.metric(sig.nome, f"{seta} {sig.leitura}")
+
+    g1, g2, g3 = st.columns(3)
+    g1.metric("Resistência próxima", f"${sr['resistencia']:,.0f}")
+    g2.metric("Preço atual", f"${sr['preco']:,.0f}")
+    g3.metric("Suporte próximo", f"${sr['suporte']:,.0f}")
+
+    ult = velas.iloc[-8:][::-1] if len(velas) else velas
+    if len(ult):
+        st.caption("Últimos padrões de candle detectados (mais recente primeiro):")
+        st.dataframe(
+            ult.assign(quando=ult.index.strftime("%d/%m %H:%M"))[["quando", "nome", "vies"]],
+            hide_index=True,
+            width="stretch",
+        )
+
+
 def render_panel(cfg: Cfg):
     """Corpo do fragment: carrega dados, prevê e desenha gráfico + métricas."""
     close, fc, back = carrega_close(cfg)
@@ -371,6 +544,9 @@ def render_panel(cfg: Cfg):
     s = compute_stats(fc, base, cfg.custo)
     draw_chart(cfg, close, fc, back, futuro, s)
     draw_metrics(cfg, close, fc, back, futuro, s)
+    if cfg.ta:
+        st.divider()
+        render_ta(cfg)
 
 
 def main():
