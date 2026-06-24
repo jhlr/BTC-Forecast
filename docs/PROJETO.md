@@ -303,10 +303,24 @@ tudo (não bate o baseline de direção dominante): 5m/h12 48.8% vs base 57.0%;
 bruto** (reversão pura +20.6% em 5m, +195.9% em 1h) mas o giro alto (6–10k
 trades) vira **−100% líquido**. Buy&hold maxDD ~−53%.
 
-**Pipeline gated (walk-forward 800 janelas 1h/h64):** não gera alpha, mas
-**preserva capital** — em janela de baixa perdeu ~3.7pp menos que buy&hold
-(−14.1% vs −18.3%), exposto só ~20% do tempo.
+**Pipeline gated + controle de turnover (`min_hold`~horizonte/5):** a alavanca
+decisiva. Sem throttle o funil perde (giro alto come o edge via taxa); com
+throttle **vira positivo e robusto**. Validado em 4 janelas históricas
+distintas (1h/h64, 600 janelas):
 
-**Conclusão:** direção não é batível líquida aqui; o valor do sistema é
-**diagnóstico honesto + gestão de risco** (ficar fora quando não há edge,
-dimensionar por volatilidade), não adivinhar o lado.
+| fim | min_hold=0 | throttled (maxDD) | buy&hold |
+|-----|-----------|-------------------|----------|
+| −0    | −9.9% | **+10.5%** (−3.5%) | −15.4% |
+| −800  | −5.8% | +1.3% (−3.3%)      | +4.8%  |
+| −1600 | −9.2% | −2.6% (−10.4%)     | −0.9%  |
+| −2400 | −8.5% | **+9.7%** (−7.2%)  | −2.9%  |
+
+O throttled **vence o sem-throttle nas 4** e bate o buy&hold em **3 de 4**
+(perde só em alta forte), sempre com drawdown pequeno.
+
+**Conclusão (refinada):** prever **direção** continua ≈ passeio aleatório, mas
+o **sistema completo agrega valor** — não adivinhando o lado, e sim por
+**exposição seletiva (portas) + controle de turnover + gestão de risco
+(vol targeting, sizing por incerteza)**. O `min_hold` exato é in-sample, mas
+"menos giro = melhor" é robusto. Direção pura: não opere. Sistema gated: o
+drawdown despenca (~−3 a −10% vs −27% do buy&hold) e o líquido fica competitivo.

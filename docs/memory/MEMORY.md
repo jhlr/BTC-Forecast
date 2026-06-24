@@ -7,3 +7,4 @@
 - [Commit por feature](feedback-commit-por-feature.md) — cada feature é um commit; dividir mudanças acumuladas
 - [Memórias em docs](memorias-em-docs.md) — memórias do projeto ficam em docs/memory/ (versionadas)
 - [venv311 + foundation models](venv311-foundation-models.md) — ambiente é .venv311 (3.11); TimesFM/Moirai/Lag-Llama/TTM + shims de compat
+- [Pipeline de decisão e turnover](pipeline-decisao-turnover.md) — valor está em exposição seletiva + risco + min_hold, não em prever direção
