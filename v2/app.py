@@ -151,69 +151,93 @@ class Stats:
     cor: str  # cor da banda
 
 
+CTX_MAX, HOR_MAX = 2048, 64  # limites do Chronos-Bolt
+
+
 def build_sidebar() -> Cfg:
-    """Form na sidebar: aplica tudo de uma vez (1 rerun). Backtest é ação à parte."""
+    """Form na sidebar (1 rerun ao aplicar). Seções em expanders; preset máximo."""
     with st.sidebar:
         st.header("Configuração")
         with st.form("config"):
             modo = st.radio("Modo do gráfico", ["Comparar com real (holdout)", "Prever futuro"])
-            context = st.slider(
-                "Contexto (velas de histórico)",
-                64,
-                2048,
-                256,
-                32,
-                help="janela que o modelo olha; máx. 2048 (limite do Chronos)",
-            )
-            horizon = st.slider("Horizonte (velas à frente)", 1, 48, 12, 1)
-            n_hist = st.slider("Velas exibidas no gráfico", 100, 2000, 500, 50)
             delta = st.selectbox(
                 "Intervalo entre velas (delta)",
                 ["5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"],
                 help="base 5m reamostrada; maior = janela cobre mais tempo",
             )
-            log = st.toggle(
-                "Prever em log-preço",
-                help="representação log comprime extremos; compare o MAPE do holdout",
-            )
-            suave = st.selectbox(
-                "Redução de ruído (suavização)",
-                denoise.METODOS,
-                help="suaviza o sinal antes de prever (mira a tendência, não o ruído)",
-            )
-            suave_win = st.slider("Janela da suavização (velas)", 3, 51, 9, 2)
-            zs_extra = st.multiselect(
-                "Sobrepor outros Chronos zero-shot",
-                [m for m in models.MODELOS_ZS if m != "bolt-small"],
-                max_selections=2,
-                help="máx. 2 — cada uma carrega um modelo na memória",
-            )
-            ensemble = st.toggle(
-                "Combinar modelos (ensemble)",
-                help="linha = mediana do base + variantes (forecast combination)",
-            )
-            conformal_on = st.toggle(
-                "Banda calibrada (conformal)",
-                help="ajusta a faixa pelo erro recente do modelo (cobertura ~80% real)",
-            )
-            custo = (
-                st.slider(
-                    "Taxa de conversão por operação (%)",
-                    0.0,
-                    2.0,
-                    1.0,
-                    0.1,
-                    help="custo (fee) aplicado ao operar a previsão",
+
+            with st.expander("🪟 Janela", expanded=True):
+                janela_max = st.toggle(
+                    "Usar o máximo",
+                    value=True,
+                    help=f"trava contexto {CTX_MAX} → horizonte {HOR_MAX} (limite do modelo)",
                 )
-                / 100
-            )
-            ta = st.toggle(
-                "📊 Análise técnica (day-trade)",
-                value=True,
-                help="candlestick + RSI/MACD + padrões e placar de viés",
-            )
-            live = st.toggle("🔴 Tempo real (Binance)")
-            every = st.slider("Atualizar a cada (s)", 5, 60, 15, 5)
+                context = st.slider(
+                    "Contexto (velas de histórico)",
+                    64,
+                    CTX_MAX,
+                    CTX_MAX,
+                    32,
+                    help="janela que o modelo olha",
+                    disabled=janela_max,
+                )
+                horizon = st.slider(
+                    "Horizonte (velas à frente)", 1, HOR_MAX, HOR_MAX, 1, disabled=janela_max
+                )
+                if janela_max:
+                    context, horizon = CTX_MAX, HOR_MAX
+                n_hist = st.slider("Velas exibidas no gráfico", 100, 2000, 500, 50)
+
+            with st.expander("🎛️ Sinal & representação"):
+                log = st.toggle(
+                    "Prever em log-preço",
+                    help="comprime extremos; compare o MAPE do holdout",
+                )
+                suave = st.selectbox(
+                    "Redução de ruído (suavização)",
+                    denoise.METODOS,
+                    help="suaviza o sinal antes de prever (mira a tendência, não o ruído)",
+                )
+                suave_win = st.slider("Janela da suavização (velas)", 3, 51, 9, 2)
+
+            with st.expander("🤖 Modelos & banda"):
+                zs_extra = st.multiselect(
+                    "Sobrepor outros Chronos zero-shot",
+                    [m for m in models.MODELOS_ZS if m != "bolt-small"],
+                    max_selections=2,
+                    help="máx. 2 — cada uma carrega um modelo na memória",
+                )
+                ensemble = st.toggle(
+                    "Combinar modelos (ensemble)",
+                    help="linha = mediana do base + variantes (forecast combination)",
+                )
+                conformal_on = st.toggle(
+                    "Banda calibrada (conformal)",
+                    help="ajusta a faixa pelo erro recente do modelo (cobertura ~80% real)",
+                )
+
+            with st.expander("📊 Análise & custo", expanded=True):
+                custo = (
+                    st.slider(
+                        "Taxa de conversão por operação (%)",
+                        0.0,
+                        2.0,
+                        1.0,
+                        0.1,
+                        help="custo (fee) aplicado ao operar a previsão",
+                    )
+                    / 100
+                )
+                ta = st.toggle(
+                    "Análise técnica (day-trade)",
+                    value=True,
+                    help="candlestick + RSI/MACD + padrões e placar de viés",
+                )
+
+            with st.expander("🔴 Tempo real"):
+                live = st.toggle("Ligar tempo real (Binance)")
+                every = st.slider("Atualizar a cada (s)", 5, 60, 15, 5)
+
             st.form_submit_button("Aplicar", width="stretch")
     return Cfg(
         modo,
