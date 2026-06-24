@@ -732,6 +732,7 @@ def render_estrategias(cfg: Cfg):
                 "Retorno líquido": f"{e.retorno:+.1%}",
                 "Retorno bruto": f"{e.retorno_bruto:+.1%}",
                 "Sharpe (líq.)": f"{e.sharpe:+.2f}",
+                "Max DD": f"{e.max_dd:.1%}",
                 "Acerto direc.": f"{e.acerto:.1%}",
                 "Trades": f"{e.trades:,}",
             }
@@ -867,7 +868,8 @@ def render_decisao(cfg: Cfg):
                 {
                     "Estratégia": e.nome,
                     "Retorno líquido": f"{e.retorno:+.2%}",
-                    "Acerto": f"{e.acerto:.1%}",
+                    "Max DD": f"{e.max_dd:.1%}",
+                    "Sortino": f"{e.sortino:+.2f}",
                     "Trades": e.trades,
                 }
                 for e in r["estrategias"]

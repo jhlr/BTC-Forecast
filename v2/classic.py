@@ -122,6 +122,8 @@ class Estrategia:
     retorno: float  # retorno total líquido (após taxa)
     retorno_bruto: float  # antes da taxa (mede o "edge" do sinal)
     sharpe: float  # anualizado, líquido
+    sortino: float  # anualizado, só pune a volatilidade de baixa
+    max_dd: float  # rebaixamento máximo (drawdown), negativo
     acerto: float  # % de acerto direcional bruto (entre as posicionadas)
     trades: int  # nº de mudanças de posição (cada uma paga taxa)
     equity: pd.Series  # curva de capital líquida (base 1.0)
@@ -135,11 +137,16 @@ def _avalia(nome: str, pos: pd.Series, ret: pd.Series, fee: float, ppa: float) -
     equity = (1 + liq).cumprod()
     pos_bruto = bruto[pos.shift(1).fillna(0) != 0]
     sharpe = (liq.mean() / liq.std() * np.sqrt(ppa)) if liq.std() > 0 else 0.0
+    downside = liq[liq < 0].std()
+    sortino = (liq.mean() / downside * np.sqrt(ppa)) if downside > 0 else 0.0
+    max_dd = float((equity / equity.cummax() - 1).min())
     return Estrategia(
         nome=nome,
         retorno=float(equity.iloc[-1] - 1),
         retorno_bruto=float((1 + bruto).cumprod().iloc[-1] - 1),
         sharpe=float(sharpe),
+        sortino=float(sortino),
+        max_dd=max_dd,
         acerto=float((pos_bruto > 0).mean()) if len(pos_bruto) else float("nan"),
         trades=int((giro > 0).sum()),
         equity=equity,
