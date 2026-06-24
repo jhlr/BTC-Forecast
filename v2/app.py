@@ -94,8 +94,6 @@ class Cfg:
     custo: float
     live: bool
     every: int
-    n_windows: int
-    rodar_bt: bool
 
 
 @dataclass
@@ -152,12 +150,7 @@ def build_sidebar() -> Cfg:
             live = st.toggle("🔴 Tempo real (Binance)")
             every = st.slider("Atualizar a cada (s)", 5, 60, 15, 5)
             st.form_submit_button("Aplicar", width="stretch")
-        st.divider()
-        n_windows = st.slider("Janelas do backtest", 100, 2000, 500, 100)
-        rodar_bt = st.button("Rodar backtest", width="stretch")
-    return Cfg(
-        modo, context, horizon, n_hist, delta, zs_extra, custo, live, every, n_windows, rodar_bt
-    )
+    return Cfg(modo, context, horizon, n_hist, delta, zs_extra, custo, live, every)
 
 
 def compute_stats(fc, base: float, custo: float) -> Stats:
@@ -380,41 +373,6 @@ def render_panel(cfg: Cfg):
     draw_metrics(cfg, close, fc, back, futuro, s)
 
 
-def render_backtest(cfg: Cfg):
-    """Backtest direcional sob demanda (respeita o delta)."""
-    st.divider()
-    st.subheader("Backtest direcional (out-of-sample)")
-    if not cfg.rodar_bt:
-        st.info("Ajuste os parâmetros na barra lateral e clique em **Rodar backtest**.")
-        return
-    close = serie(cfg.delta)
-    barra = st.progress(0.0, f"Rodando backtest (Δ {cfg.delta})...")
-    m = models.backtest(
-        get_pipeline(),
-        close,
-        context=cfg.context,
-        horizon=cfg.horizon,
-        n_windows=cfg.n_windows,
-        progress=lambda p: barra.progress(p),
-    )
-    barra.empty()
-    c = st.columns(4)
-    c[0].metric(
-        "Acurácia direcional",
-        f"{m['acuracia']:.2%}",
-        f"{m['acuracia'] - m['baseline']:+.2%} vs baseline",
-    )
-    c[1].metric("Baseline (maj.)", f"{m['baseline']:.2%}")
-    c[2].metric(
-        "MAPE Chronos",
-        f"{m['mape']:.2%}",
-        f"{m['mape'] - m['mape_naive']:+.2%} vs naive",
-        delta_color="inverse",
-    )
-    c[3].metric("MAPE naive", f"{m['mape_naive']:.2%}")
-    st.caption(f"{m['n']:,} janelas avaliadas · direção real subiu em {m['subiu']:.1%} dos casos")
-
-
 def main():
     st.set_page_config(page_title="Bitcoin · Chronos", page_icon="₿", layout="wide")
     st.markdown(
@@ -426,7 +384,6 @@ def main():
     cfg = build_sidebar()
     # fragment com run_every dinâmico: no tempo real só o painel re-roda no timer
     st.fragment(run_every=cfg.every if cfg.live else None)(render_panel)(cfg)
-    render_backtest(cfg)
 
 
 if __name__ == "__main__":
