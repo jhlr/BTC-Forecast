@@ -1,8 +1,23 @@
+# Python 3.11 (use o .venv311). Crie com: uv venv --python 3.11 .venv311
+# e instale com: VIRTUAL_ENV=.venv311 uv pip install -r requirements.txt
 chronos-forecasting
 torch>=2.0
 pandas>=2.0
 numpy
+scipy
 requests
 streamlit>=1.30
 plotly
 mlflow
+
+# outros foundation models zero-shot (rodam em CPU; baixam checkpoint na 1ª vez)
+timesfm
+uni2ts          # Moirai
+lag-llama
+granite-tsfm    # TTM (tsfm_public)
+
+# compat: lightning/gluonts (Lag-Llama, Moirai) ainda usam pkg_resources
+setuptools<81
+
+# formatação
+black

@@ -1,8 +1,9 @@
 # BTC · Previsão de preço com Chronos
 
-Predição de série temporal do preço do Bitcoin com o **Chronos** (foundation
-zero-shot da Amazon, PyTorch), app em Streamlit, fine-tuning opcional e
-versionamento de modelos via MLflow.
+Predição de série temporal do preço do Bitcoin com **foundation models
+zero-shot** (Chronos/Amazon como base, + TimesFM/Google, Moirai/Salesforce,
+Lag-Llama e TTM/IBM como comparação e ensemble), app em Streamlit,
+fine-tuning opcional do Chronos e versionamento de modelos via MLflow.
 
 > Realidade: prever a **direção** do BTC em horizonte curto é ~passeio aleatório
 > (≈50% em avaliação justa). O fine-tuning não supera o base de forma robusta.
@@ -10,11 +11,16 @@ versionamento de modelos via MLflow.
 
 ## Instalação
 
+Python **3.11** (os foundation models não têm wheels p/ 3.14). Use o `uv`:
+
 ```bash
-.venv/bin/python -m pip install -r requirements.txt   # pip está com alias global; use o do venv
+uv venv --python 3.11 .venv311
+source .venv311/bin/activate
+VIRTUAL_ENV=.venv311 uv pip install -r requirements.txt
 ```
 
-Python 3.14, MPS (Apple Silicon) usado automaticamente quando disponível.
+Chronos roda em **MPS** (Apple Silicon) automaticamente; os demais foundation
+models rodam em CPU e baixam o checkpoint na 1ª seleção no app.
 
 ## Uso (CLI)
 
@@ -46,10 +52,14 @@ o torch/chronos só carregam ao importar `v2.models`/`v2.training`.
 
 ```
 v2/
-  __init__.py   API pública (lazy)            cli.py       parsing único (subcomandos)
-  data.py       IO / Binance / reamostragem   __main__.py  python -m v2 -> cli
-  models.py     Chronos: load/forecast/backtest
-  training.py   finetune (parte do zero-shot)
+  __init__.py   API pública (lazy)            cli.py        parsing único (subcomandos)
+  data.py       IO / Binance / reamostragem   __main__.py   python -m v2 -> cli
+  models.py     Chronos: load/forecast/backtest/conformal
+  foundation.py TimesFM · Moirai · Lag-Llama · TTM (mesma interface)
+  patterns.py   análise técnica (RSI/MACD/candles/S-R + placar)
+  classic.py    diagnóstico (variance ratio/ACF) + estratégia/PnL
+  denoise.py    redução de ruído (EMA/mediana/SMA/Savitzky-Golay)
+  training.py   finetune do Chronos (sem treino do zero)
   registry.py   snapshots locais + MLflow
   app.py        Streamlit + Plotly
 data/    CSVs (base 5m; deltas via reamostragem)
