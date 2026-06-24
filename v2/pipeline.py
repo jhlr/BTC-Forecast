@@ -1,0 +1,168 @@
+"""
+Pipeline de decisão: funil que aplica TODOS os modelos e otimizações do projeto
+numa única recomendação acionável (comprar / vender / ficar fora).
+
+Funil (cada porta barra antes de gastar a próxima):
+  0. denoise          -> sinal limpo (feito pelo caller)
+  1. diagnóstico      -> PORTA 1: há previsibilidade? (variance ratio)
+  2. ensemble         -> ponto robusto + (des)concordância entre os modelos
+  3. conformal        -> incerteza calibrada -> vira o tamanho da posição
+  4. confluência téc. -> PORTA 2/3: padrões concordam (ponderado pelo regime)
+  5. custo/break-even -> PORTA 4: o movimento esperado cobre a taxa?
+  6. sizing por vol   -> tamanho ∝ 1/incerteza; stop no suporte/resistência
+
+Lógica pura (numpy/pandas + módulos do projeto). O caller injeta os modelos já
+carregados em `forecasters` (nome -> objeto com predict_quantiles), então isto
+não carrega torch e é testável isolado.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+
+from v2 import classic, models, patterns
+
+# pesos da confluência técnica por regime: no curto prazo (reversão) confiamos
+# em sinais de reversão; em tendência, nos de continuação.
+PESOS_REGIME = {
+    "reversão à média": {"RSI": 1.5, "Bollinger": 1.5, "Candle": 1.5, "MACD": 0.5, "EMA": 0.5},
+    "tendência (momentum)": {"RSI": 0.5, "Bollinger": 0.5, "Candle": 1.0, "MACD": 1.5, "EMA": 1.5},
+}
+
+
+@dataclass
+class Porta:
+    nome: str
+    passou: bool
+    detalhe: str
+
+
+@dataclass
+class Decisao:
+    acao: str  # COMPRAR / VENDER / FICAR FORA
+    lado: str  # alta / baixa / -
+    tamanho: float  # fração do capital (0..1), por volatilidade
+    confianca: float  # 0..1
+    preco: float
+    alvo: float
+    stop: float
+    move_esp: float  # movimento esperado (mediana do ensemble)
+    banda: float  # largura relativa da banda conformal
+    regime: str
+    portas: list[Porta]
+    forecasts: dict = field(default_factory=dict)  # nome -> preço previsto (H passos)
+    concordancia: float = 0.0  # fração de modelos no lado dominante
+
+
+def _tech_bias(df: pd.DataFrame, regime: str) -> tuple[float, str]:
+    """Viés técnico ponderado pelo regime. Retorna (score, leitura)."""
+    pesos = PESOS_REGIME.get(regime, {})
+    sinais = patterns.read_signals(df)
+    sign = {"alta": 1, "baixa": -1, "neutro": 0}
+    score = 0.0
+    for s in sinais:
+        chave = next((k for k in pesos if s.nome.startswith(k)), None)
+        score += pesos.get(chave, 1.0) * sign[s.vies]
+    leitura = "alta" if score > 0 else "baixa" if score < 0 else "neutro"
+    return score, leitura
+
+
+def decide(
+    close: pd.Series,
+    ohlcv_df: pd.DataFrame,
+    forecasters: dict,
+    *,
+    horizon: int = 64,
+    context: int = 512,
+    fee: float = 0.001,
+    conformal_half=None,
+    vr_k: int = 8,
+    min_concordancia: float = 0.6,
+    close_raw: pd.Series | None = None,
+) -> Decisao:
+    """Roda o funil completo e devolve a decisão. `forecasters`: nome -> modelo
+    com `predict_quantiles` (Chronos ou foundation). `conformal_half`: array por
+    passo da meia-largura calibrada do modelo ativo (opcional). `close_raw`: série
+    SEM suavização p/ o diagnóstico (denoise infla a autocorrelação -> falso
+    'tendência'); se None, usa `close`."""
+    preco = float(close.iloc[-1])
+    portas: list[Porta] = []
+
+    # 1. DIAGNÓSTICO — há previsibilidade? (nos retornos crus, não suavizados)
+    vr = classic.variance_ratio(close if close_raw is None else close_raw, k=vr_k)
+    tem_sinal = vr.leitura != "passeio aleatório"
+    portas.append(Porta("Regime", tem_sinal, f"{vr.leitura} (VR={vr.vr:.3f}, p={vr.p:.3f})"))
+
+    # 2. ENSEMBLE — todos os modelos
+    finais: dict[str, float] = {}
+    for nome, fc in forecasters.items():
+        prev = models.forecast(fc, close, context=context, horizon=horizon)
+        finais[nome] = float(prev["mid"].iloc[-1])
+    vals = np.array(list(finais.values()))
+    ens = float(np.median(vals))
+    move = ens / preco - 1
+    lado = "alta" if move >= 0 else "baixa"
+    sinal_lado = np.sign(vals - preco)
+    dom = np.sign(move) if move != 0 else 1
+    concord = float(np.mean(sinal_lado == dom)) if len(vals) else 0.0
+    portas.append(
+        Porta(
+            f"Concordância dos modelos ({len(finais)})",
+            concord >= min_concordancia,
+            f"{concord:.0%} no lado {lado}",
+        )
+    )
+
+    # 3. CONFORMAL — incerteza calibrada (vira o sizing)
+    if conformal_half is not None and len(conformal_half):
+        half = float(conformal_half[min(horizon, len(conformal_half)) - 1])
+    else:
+        half = float(np.std(vals)) if len(vals) > 1 else preco * 0.01
+    banda_rel = half / preco
+
+    # 4. CONFLUÊNCIA TÉCNICA — ponderada pelo regime
+    _, tbias = _tech_bias(ohlcv_df, vr.leitura)
+    tec_ok = tbias == lado
+    portas.append(Porta("Confluência técnica", tec_ok, f"viés técnico {tbias}"))
+
+    # 5. CUSTO / BREAK-EVEN — o movimento cobre a taxa e a banda está do lado certo?
+    pior = abs(move) - banda_rel  # extremo da banda contra a aposta
+    cobre = abs(move) > fee
+    portas.append(
+        Porta(
+            f"Cobre a taxa ({fee:.2%})",
+            cobre,
+            f"move {move:+.2%} vs taxa {fee:.2%} (pior caso {pior:+.2%})",
+        )
+    )
+
+    # 6. SIZING por volatilidade + stop no suporte/resistência
+    sr = patterns.support_resistance(ohlcv_df)
+    passou_tudo = all(p.passou for p in portas)
+    if passou_tudo:
+        acao = "COMPRAR" if lado == "alta" else "VENDER"
+        # tamanho ∝ folga sobre a taxa / incerteza, modulado pela concordância
+        tamanho = float(np.clip((abs(move) - fee) / max(banda_rel, 1e-6), 0, 1) * concord)
+        stop = sr["suporte"] if lado == "alta" else sr["resistencia"]
+    else:
+        acao, tamanho, stop = "FICAR FORA", 0.0, preco
+    confianca = float(np.clip(concord * (1 if tem_sinal else 0) * (1 if tec_ok else 0.3), 0, 1))
+
+    return Decisao(
+        acao=acao,
+        lado=lado if passou_tudo else "-",
+        tamanho=tamanho,
+        confianca=confianca,
+        preco=preco,
+        alvo=ens,
+        stop=float(stop),
+        move_esp=move,
+        banda=banda_rel,
+        regime=vr.leitura,
+        portas=portas,
+        forecasts=finais,
+        concordancia=concord,
+    )

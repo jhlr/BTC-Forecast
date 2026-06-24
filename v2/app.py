@@ -20,7 +20,7 @@ from plotly.subplots import make_subplots
 # streamlit roda este arquivo pelo caminho: adiciona a raiz do projeto ao path
 # para `import v2` funcionar, então importa os módulos do pacote.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from v2 import classic, data, denoise, foundation, models, patterns  # noqa: E402
+from v2 import classic, data, denoise, foundation, models, patterns, pipeline  # noqa: E402
 
 CSV = "data/btc_5m_raw.csv"  # base única; deltas saem por reamostragem
 PALETA = ["#ab47bc", "#26c6da", "#ec407a", "#66bb6a", "#ffa726"]
@@ -150,6 +150,7 @@ class Cfg:
     conformal: bool
     custo: float
     ta: bool
+    decisao: bool
     live: bool
     every: int
 
@@ -250,6 +251,11 @@ def build_sidebar() -> Cfg:
                     value=True,
                     help="candlestick + RSI/MACD + padrões e placar de viés",
                 )
+                decisao = st.toggle(
+                    "🎯 Decisão (funil c/ todos os modelos)",
+                    help="roda Chronos + 4 foundation models e as 4 portas; "
+                    "pesado (CPU), cacheado por config",
+                )
 
             with st.expander("🔴 Tempo real"):
                 live = st.toggle("Ligar tempo real (Binance)")
@@ -270,6 +276,7 @@ def build_sidebar() -> Cfg:
         conformal_on,
         custo,
         ta,
+        decisao,
         live,
         every,
     )
@@ -781,8 +788,67 @@ def render_ta(cfg: Cfg):
         )
 
 
+@st.cache_data(show_spinner="🎯 Rodando o funil de decisão (todos os modelos)...")
+def decisao_cached(delta, horizon, context, fee, suave, suave_win):
+    """Roda o pipeline com Chronos ativo + os 4 foundation models (cacheado)."""
+    close = serie_proc(delta, suave, suave_win)
+    freq = data.freq_from_interval(delta)
+    fcs = {"chronos": get_pipeline()}
+    for nome in foundation.FOUND_REPOS:
+        fcs[nome] = get_foundation(nome, context, horizon, freq)
+    half = conformal(delta, context, horizon)
+    return pipeline.decide(
+        close,
+        ohlcv(delta),
+        fcs,
+        horizon=horizon,
+        context=context,
+        fee=fee or 0.001,
+        conformal_half=half,
+        close_raw=serie(delta),
+    )
+
+
+def render_decisao(cfg: Cfg):
+    """🎯 Decisão: veredito único + as 4 portas + dispersão dos modelos."""
+    st.subheader("🎯 Decisão (funil: todos os modelos + otimizações)")
+    d = decisao_cached(cfg.delta, cfg.horizon, cfg.context, cfg.custo, cfg.suave, cfg.suave_win)
+    cores = {"COMPRAR": "#26a69a", "VENDER": "#ef5350", "FICAR FORA": "#9e9e9e"}
+    st.markdown(
+        f"<h2 style='color:{cores[d.acao]};margin:0'>{d.acao}"
+        f"<span style='font-size:0.5em;color:#888'> · {d.regime}</span></h2>",
+        unsafe_allow_html=True,
+    )
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Movimento esperado", f"{d.move_esp:+.2%}", help="mediana do ensemble")
+    c2.metric("Tamanho (por vol.)", f"{d.tamanho:.0%}", help="∝ folga sobre a taxa / incerteza")
+    c3.metric("Confiança", f"{d.confianca:.0%}", f"{d.concordancia:.0%} dos modelos")
+    c4.metric("Banda (incerteza)", f"{d.banda:.2%}", help="meia-largura conformal relativa")
+
+    st.markdown("**Portas do funil** (todas precisam passar):")
+    for p in d.portas:
+        icone = "🟢" if p.passou else "🔴"
+        st.markdown(f"{icone} **{p.nome}** — {p.detalhe}")
+
+    if d.acao != "FICAR FORA":
+        a1, a2, a3 = st.columns(3)
+        a1.metric("Entrada", f"${d.preco:,.0f}")
+        a2.metric("Alvo", f"${d.alvo:,.0f}", f"{d.alvo / d.preco - 1:+.2%}")
+        a3.metric("Stop", f"${d.stop:,.0f}", f"{d.stop / d.preco - 1:+.2%}")
+
+    disp = pd.DataFrame(
+        {"modelo": list(d.forecasts), "preço previsto": [round(v) for v in d.forecasts.values()]}
+    )
+    disp["vs agora"] = [f"{v / d.preco - 1:+.2%}" for v in d.forecasts.values()]
+    st.caption("Previsão de cada modelo (H passos à frente):")
+    st.dataframe(disp, hide_index=True, width="stretch")
+
+
 def render_panel(cfg: Cfg):
     """Corpo do fragment: carrega dados, prevê e desenha gráfico + métricas."""
+    if cfg.decisao:
+        render_decisao(cfg)
+        st.divider()
     close, fc, back = carrega_close(cfg)
     if cfg.conformal:
         fc = aplica_conformal(fc, conformal(cfg.delta, cfg.context, cfg.horizon))
