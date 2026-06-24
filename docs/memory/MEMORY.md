@@ -6,3 +6,4 @@
 - [Sem treino do zero](feedback-sem-treino-do-zero.md) — nunca treinar do zero; no máximo finetuning de zero-shot
 - [Commit por feature](feedback-commit-por-feature.md) — cada feature é um commit; dividir mudanças acumuladas
 - [Memórias em docs](memorias-em-docs.md) — memórias do projeto ficam em docs/memory/ (versionadas)
+- [venv311 + foundation models](venv311-foundation-models.md) — ambiente é .venv311 (3.11); TimesFM/Moirai/Lag-Llama/TTM + shims de compat
