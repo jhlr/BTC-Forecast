@@ -225,12 +225,19 @@ python -m v2 tune --csv data/btc_5m_raw.csv --strides 1 3 12 48 \
 
 ## 9. Ambiente e armadilhas
 
-- **`.venv`** (Python 3.14). Deps em `requirements.txt`: chronos-forecasting,
-  torch, pandas, numpy, requests, streamlit, plotly, mlflow.
-- **`pip` está com alias para `pip3.14` (global)** — dentro do venv o `pip`
-  solto vai pro global. Use sempre **`.venv/bin/python -m pip`**.
-- **MPS**: disponível nesta máquina. Saídas do modelo voltam no device, então o
-  core faz `.cpu().numpy()` antes de converter (no-op em CPU).
+- **`.venv311`** (Python 3.11) — único ambiente. O `.venv` (3.14) foi apagado
+  porque os foundation models novos não têm wheels p/ 3.14. Criado com
+  `uv venv --python 3.11 .venv311`; instala com
+  `VIRTUAL_ENV=.venv311 uv pip install -r requirements.txt` (o venv não tem
+  `pip`; use `uv pip`).
+- **Compat dos foundation models** (ver `v2/foundation.py`):
+  - `setuptools<81` — lightning/gluonts ainda usam `pkg_resources`.
+  - gluonts 0.14 × pandas 2.2: `get_lags_for_frequency` espera nomes de offset
+    antigos (`H`/`T`/`S`); shim `_patch_gluonts_freq` normaliza.
+  - torch≥2.6 `weights_only=True` quebra o checkpoint do Lag-Llama → context
+    manager `_full_load`.
+- **MPS**: Chronos roda em MPS; os foundation models rodam em CPU (suporte a MPS
+  varia). Saídas voltam no device, então o core faz `.cpu().numpy()`.
 - **Histórico de caminho**: a pasta já se chamou `AVIDA` e foi renomeada para
   `btc`. O MLflow havia gravado `artifact_location` absoluto apontando para
   `AVIDA`, o que quebrava o `undo`. Corrigido reescrevendo os caminhos no
@@ -243,12 +250,63 @@ python -m v2 tune --csv data/btc_5m_raw.csv --strides 1 3 12 48 \
 ## 10. Como rodar (resumo)
 
 ```bash
-source .venv/bin/activate              # ou use .venv/bin/python direto
-.venv/bin/python -m pip install -r requirements.txt
+source .venv311/bin/activate           # ou use .venv311/bin/python direto
+VIRTUAL_ENV=.venv311 uv pip install -r requirements.txt
 
-.venv/bin/python -m v2 run            # app na porta 8500
-.venv/bin/python -m v2 bt --csv data/btc_5m_raw.csv --windows 3000
-.venv/bin/python -m v2 tune --csv data/btc_5m_raw.csv --context 2048 --lr 1e-4
-.venv/bin/python -m v2 base --csv data/btc_5m_raw.csv --windows 300
-.venv/bin/python -m v2 undo --list
+.venv311/bin/python -m v2 run          # app na porta 8500
+.venv311/bin/python -m v2 bt --csv data/btc_5m_raw.csv --windows 3000
+.venv311/bin/python -m v2 tune --csv data/btc_5m_raw.csv --context 2048 --lr 1e-4
+.venv311/bin/python -m v2 base --csv data/btc_5m_raw.csv --windows 300
+.venv311/bin/python -m v2 undo --list
 ```
+
+---
+
+## 11. Foundation models + pipeline de decisão
+
+### Modelos (7 comparáveis no app)
+- **Chronos-Bolt** (Amazon): ativo = `models/chronos-btc` (finetune da head);
+  zero-shot tiny/mini/small/base. Roda em **MPS**.
+- **Outros foundation** (`v2/foundation.py`, mesma interface `predict_quantiles`,
+  CPU): **TimesFM** (Google 2.5-200m), **Moirai** (Salesforce 1.1-R-small),
+  **Lag-Llama** (via gluonts), **TTM** (IBM granite-r2, ponto determinístico).
+- O app sobrepõe até 3 no gráfico e o **ensemble** combina pela mediana.
+
+### Otimizações aplicadas
+- **Representação**: opção log-preço (`models.forecast(log=True)`).
+- **Redução de ruído** (`v2/denoise.py`): EMA/mediana/SMA causais + Savitzky-Golay.
+- **Diagnóstico** (`v2/classic.py`): variance ratio (Lo–MacKinlay) + ACF → regime.
+- **Ensemble**: mediana de todos os modelos (combinação de previsões).
+- **Conformal adaptativo (ACI)**: `models.conformal_half_aci` ajusta a cobertura
+  online (Gibbs–Candès) — corrige a sub-cobertura perigosa do 5m.
+- **Volatility targeting** (`classic.vol_target_scale`): sizing ∝ vol-alvo/vol-real.
+- **Risco**: max drawdown e Sortino além do Sharpe.
+
+### Pipeline de decisão (`v2/pipeline.py`)
+Funil `decide()` → COMPRAR / VENDER / FICAR FORA, com 4 portas:
+1. **Regime** — só opera se não for passeio aleatório.
+2. **Concordância dos modelos** — ensemble tem que concordar no lado.
+3. **Confluência técnica** — padrões (ponderados pelo regime) confirmam.
+4. **Break-even** — movimento esperado cobre a taxa.
+Passando tudo: sizing por volatility targeting, stop no suporte/resistência.
+`backtest_pipeline()` valida walk-forward o funil vs comprar-e-segurar.
+
+### Estatísticas medidas (junho/2026, base 5m completa)
+**Diagnóstico (variance ratio, k=8):** 5m/15m/1h = reversão à média
+(p<0.001); 4h/1d = passeio aleatório. Sinal só no curto prazo.
+
+**Chronos ativo — backtest direcional (500 janelas):** edge **negativo** em
+tudo (não bate o baseline de direção dominante): 5m/h12 48.8% vs base 57.0%;
+1h/h64 57.4% vs base 60.6%. MAPE ≈ ingênuo (repetir o último preço).
+
+**Estratégia técnica (20k velas, fee 0.1%):** edge de reversão é **real no
+bruto** (reversão pura +20.6% em 5m, +195.9% em 1h) mas o giro alto (6–10k
+trades) vira **−100% líquido**. Buy&hold maxDD ~−53%.
+
+**Pipeline gated (walk-forward 800 janelas 1h/h64):** não gera alpha, mas
+**preserva capital** — em janela de baixa perdeu ~3.7pp menos que buy&hold
+(−14.1% vs −18.3%), exposto só ~20% do tempo.
+
+**Conclusão:** direção não é batível líquida aqui; o valor do sistema é
+**diagnóstico honesto + gestão de risco** (ficar fora quando não há edge,
+dimensionar por volatilidade), não adivinhar o lado.
