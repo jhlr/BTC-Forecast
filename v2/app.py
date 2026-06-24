@@ -104,6 +104,7 @@ class Cfg:
     n_hist: int
     delta: str
     zs_extra: list
+    ensemble: bool
     custo: float
     ta: bool
     live: bool
@@ -150,6 +151,10 @@ def build_sidebar() -> Cfg:
                 max_selections=2,
                 help="máx. 2 — cada uma carrega um modelo na memória",
             )
+            ensemble = st.toggle(
+                "Combinar modelos (ensemble)",
+                help="linha = mediana do base + variantes (forecast combination)",
+            )
             custo = (
                 st.slider(
                     "Taxa de conversão por operação (%)",
@@ -169,7 +174,7 @@ def build_sidebar() -> Cfg:
             live = st.toggle("🔴 Tempo real (Binance)")
             every = st.slider("Atualizar a cada (s)", 5, 60, 15, 5)
             st.form_submit_button("Aplicar", width="stretch")
-    return Cfg(modo, context, horizon, n_hist, delta, zs_extra, custo, ta, live, every)
+    return Cfg(modo, context, horizon, n_hist, delta, zs_extra, ensemble, custo, ta, live, every)
 
 
 def compute_stats(fc, base: float, custo: float) -> Stats:
@@ -277,6 +282,7 @@ def draw_chart(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
             )
         )
 
+    mids = [fc["mid"]]  # base + variantes, p/ o ensemble (mediana)
     for i, nome in enumerate(cfg.zs_extra):  # variantes zero-shot (uma linha cada)
         if cfg.live:
             mid = models.forecast(
@@ -289,12 +295,24 @@ def draw_chart(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
             )["mid"]
         else:
             mid = prever_variante(nome, cfg.modo, cfg.delta, cfg.context, cfg.horizon, back)
+        mids.append(mid)
         fig.add_trace(
             go.Scatter(
                 x=[ax] + list(mid.index),
                 y=[ay] + list(mid.values),
                 name=f"Chronos {nome}",
                 line=dict(color=PALETA[i % len(PALETA)], width=2, dash="dot"),
+            )
+        )
+
+    if cfg.ensemble and len(mids) > 1:  # combinação de previsões (mediana dos modelos)
+        combo = pd.concat(mids, axis=1).median(axis=1)
+        fig.add_trace(
+            go.Scatter(
+                x=[ax] + list(combo.index),
+                y=[ay] + list(combo.values),
+                name=f"Ensemble (mediana de {len(mids)})",
+                line=dict(color="#ffffff", width=3),
             )
         )
 
