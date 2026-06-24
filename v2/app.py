@@ -20,7 +20,7 @@ from plotly.subplots import make_subplots
 # streamlit roda este arquivo pelo caminho: adiciona a raiz do projeto ao path
 # para `import v2` funcionar, então importa os módulos do pacote.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from v2 import classic, data, models, patterns  # noqa: E402
+from v2 import classic, data, denoise, models, patterns  # noqa: E402
 
 CSV = "data/btc_5m_raw.csv"  # base única; deltas saem por reamostragem
 PALETA = ["#ab47bc", "#26c6da", "#ec407a", "#66bb6a", "#ffa726"]
@@ -57,6 +57,12 @@ def serie(delta: str):
 
 
 @st.cache_data(show_spinner=False)
+def serie_proc(delta: str, metodo: str, win: int):
+    """Série do delta com redução de ruído aplicada (ou crua se 'nenhuma')."""
+    return denoise.denoise(serie(delta), metodo, win)
+
+
+@st.cache_data(show_spinner=False)
 def ohlcv(delta: str):
     df = get_ohlcv(CSV)
     return df if delta == "5m" else data.resample_ohlcv(df, delta)
@@ -78,10 +84,9 @@ def faz_forecast(close, modo, context, horizon, passo, log=False):
 
 
 @st.cache_data(show_spinner="Prevendo...")
-def prever(modo, delta, context, horizon, log):
-    return faz_forecast(
-        serie(delta), modo, context, horizon, data.step_from_interval(delta), log=log
-    )
+def prever(modo, delta, context, horizon, log, metodo, win):
+    close = serie_proc(delta, metodo, win)
+    return faz_forecast(close, modo, context, horizon, data.step_from_interval(delta), log=log)
 
 
 @st.cache_data(show_spinner="Calibrando banda (conformal)...")
@@ -122,6 +127,8 @@ class Cfg:
     n_hist: int
     delta: str
     log: bool
+    suave: str
+    suave_win: int
     zs_extra: list
     ensemble: bool
     conformal: bool
@@ -169,6 +176,12 @@ def build_sidebar() -> Cfg:
                 "Prever em log-preço",
                 help="representação log comprime extremos; compare o MAPE do holdout",
             )
+            suave = st.selectbox(
+                "Redução de ruído (suavização)",
+                denoise.METODOS,
+                help="suaviza o sinal antes de prever (mira a tendência, não o ruído)",
+            )
+            suave_win = st.slider("Janela da suavização (velas)", 3, 51, 9, 2)
             zs_extra = st.multiselect(
                 "Sobrepor outros Chronos zero-shot",
                 [m for m in models.MODELOS_ZS if m != "bolt-small"],
@@ -209,6 +222,8 @@ def build_sidebar() -> Cfg:
         n_hist,
         delta,
         log,
+        suave,
+        suave_win,
         zs_extra,
         ensemble,
         conformal_on,
@@ -253,15 +268,18 @@ def carrega_close(cfg: Cfg):
         except Exception as e:
             close = serie(cfg.delta)
             st.warning(f"Falha ao buscar ao vivo ({e}); usando o CSV.")
+        close = denoise.denoise(close, cfg.suave, cfg.suave_win)
         fc, back = faz_forecast(close, cfg.modo, cfg.context, cfg.horizon, passo, log=cfg.log)
     else:
-        close = serie(cfg.delta)
+        close = serie_proc(cfg.delta, cfg.suave, cfg.suave_win)
         st.caption(
             f"{len(close):,} velas · Δ {cfg.delta} · contexto cobre "
             f"{cfg.context * passo} · {close.index[0]:%d/%m %H:%M} → "
             f"{close.index[-1]:%d/%m %H:%M}"
         )
-        fc, back = prever(cfg.modo, cfg.delta, cfg.context, cfg.horizon, cfg.log)
+        fc, back = prever(
+            cfg.modo, cfg.delta, cfg.context, cfg.horizon, cfg.log, cfg.suave, cfg.suave_win
+        )
     return close, fc, back
 
 
@@ -269,8 +287,21 @@ def draw_chart(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
     """Real + banda (cor da certeza) + previsão + variantes + break-even."""
     hist = close.iloc[-cfg.n_hist :] if futuro else close.iloc[-(cfg.n_hist + cfg.horizon) :]
     fig = go.Figure()
+    if cfg.suave != "nenhuma" and not cfg.live:  # série crua ao fundo p/ comparar
+        cru = serie(cfg.delta).reindex(hist.index)
+        fig.add_trace(
+            go.Scatter(
+                x=cru.index,
+                y=cru.values,
+                name="Real (cru)",
+                line=dict(color="rgba(247,147,26,0.30)", width=1),
+            )
+        )
+    nome_real = f"Real ({cfg.suave})" if cfg.suave != "nenhuma" else "Real"
     fig.add_trace(
-        go.Scatter(x=hist.index, y=hist.values, name="Real", line=dict(color="#f7931a", width=1.5))
+        go.Scatter(
+            x=hist.index, y=hist.values, name=nome_real, line=dict(color="#f7931a", width=1.5)
+        )
     )
 
     split = len(close) - back  # ponto de junção (último real)
