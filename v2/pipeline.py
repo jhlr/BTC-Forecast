@@ -191,6 +191,18 @@ def _aplica_min_hold(side: np.ndarray, m: int) -> np.ndarray:
     return out
 
 
+def _no_trade_band(pos: np.ndarray, band: float) -> np.ndarray:
+    """Só rebalanceia quando a posição-alvo muda mais que `band` (corta o
+    micro-giro do vol targeting, que mexe na magnitude toda vela)."""
+    out = np.empty_like(pos)
+    cur = 0.0
+    for i, p in enumerate(pos):
+        if abs(p - cur) >= band or (p == 0.0 and cur != 0.0):
+            cur = p
+        out[i] = cur
+    return out
+
+
 def backtest_pipeline(
     pipe,
     close: pd.Series,
@@ -203,6 +215,7 @@ def backtest_pipeline(
     vr_k: int = 8,
     vol_target: bool = True,
     min_hold: int | None = None,
+    no_trade_band: float = 0.1,
 ) -> dict:
     """Walk-forward do funil: o gated bate comprar-e-segurar líquido?
 
@@ -231,9 +244,11 @@ def backtest_pipeline(
     concorda = (model_side == tech) & (tech != 0)
     side = np.where(gate_cost & concorda & regime_ok, model_side, 0.0)
     if min_hold > 0:
-        side = _aplica_min_hold(side, min_hold)  # reduz giro -> menos taxa
+        side = _aplica_min_hold(side, min_hold)  # reduz giro de troca de lado
     if vol_target:
         side = side * classic.vol_target_scale(close).to_numpy()[ends]
+    if no_trade_band > 0:
+        side = _no_trade_band(side, no_trade_band)  # corta micro-rebalanceamento
 
     # avalia SÓ na janela testada (senão o buy-and-hold soma anos e fica injusto)
     pos_full = pd.Series(0.0, index=close.index)
