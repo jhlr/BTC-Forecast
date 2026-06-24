@@ -12,6 +12,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime
 
+import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
@@ -549,6 +550,63 @@ def render_diagnostico(cfg: Cfg):
     draw_acf(a, conf)
 
 
+@st.cache_data(show_spinner="Avaliando estratégias...")
+def estrategias(delta: str, n: int, fee: float):
+    return classic.backtest_estrategias(ohlcv(delta).iloc[-n:], fee=fee)
+
+
+def draw_equity(ests):
+    """Curvas de capital líquidas das estratégias (base 1.0)."""
+    fig = go.Figure()
+    cores = {"Técnica (padrões)": "#42a5f5", "Comprar e segurar": "#f7931a"}
+    for e in ests:
+        eq = e.equity
+        fig.add_trace(
+            go.Scatter(
+                x=eq.index,
+                y=eq.values,
+                name=e.nome,
+                line=dict(color=cores.get(e.nome, "#9e9e9e"), width=1.5),
+            )
+        )
+    fig.add_hline(y=1.0, line=dict(color="#9e9e9e", width=0.7, dash="dot"))
+    fig.update_layout(
+        height=300,
+        margin=dict(t=10, b=10),
+        yaxis_title="capital (base 1.0)",
+        legend=dict(orientation="h", y=1.06, x=0),
+        uirevision="equity",
+    )
+    st.plotly_chart(fig, width="stretch", key="equity_chart")
+
+
+def render_estrategias(cfg: Cfg):
+    """E — backtest das estratégias (PnL/Sharpe após taxa) usando os padrões."""
+    st.markdown("**Estratégia técnica vs. baselines** (PnL/Sharpe após taxa)")
+    n = min(len(ohlcv(cfg.delta)), 20000)
+    ests = estrategias(cfg.delta, n, cfg.custo or 0.001)
+    tabela = pd.DataFrame(
+        [
+            {
+                "Estratégia": e.nome,
+                "Retorno líquido": f"{e.retorno:+.1%}",
+                "Retorno bruto": f"{e.retorno_bruto:+.1%}",
+                "Sharpe (líq.)": f"{e.sharpe:+.2f}",
+                "Acerto direc.": f"{e.acerto:.1%}",
+                "Trades": f"{e.trades:,}",
+            }
+            for e in ests
+        ]
+    )
+    st.dataframe(tabela, hide_index=True, width="stretch")
+    draw_equity(ests)
+    st.caption(
+        f"Janela: últimas {n:,} velas Δ{cfg.delta} · taxa {cfg.custo or 0.001:.2%}/operação. "
+        "**Bruto** mede o edge do sinal; **líquido** desconta a taxa em cada giro — "
+        "no curto prazo o giro alto costuma comer o edge."
+    )
+
+
 def render_ta(cfg: Cfg):
     """Seção de análise técnica: gráfico, sinais e placar de viés (day-trade)."""
     st.subheader("📊 Análise técnica (day-trade)")
@@ -578,6 +636,8 @@ def render_ta(cfg: Cfg):
 
     st.divider()
     render_diagnostico(cfg)
+    st.divider()
+    render_estrategias(cfg)
 
     ult = velas.iloc[-8:][::-1] if len(velas) else velas
     if len(ult):

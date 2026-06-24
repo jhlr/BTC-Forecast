@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from v2 import patterns
+
 
 def log_returns(close: pd.Series) -> pd.Series:
     """Retornos logarítmicos (aditivos no tempo, base das estatísticas)."""
@@ -70,3 +72,92 @@ def acf_conf(close: pd.Series) -> float:
     """Banda de confiança ~95% da ACF sob hipótese de ruído branco (±1.96/√n)."""
     n = len(close) - 1
     return 1.96 / np.sqrt(n) if n > 0 else float("nan")
+
+
+# --------------------------------------------------------------------------- #
+# E — Estratégias + avaliação (PnL / Sharpe após taxa), junto aos padrões
+# --------------------------------------------------------------------------- #
+def candle_bias(df: pd.DataFrame) -> pd.Series:
+    """Viés do padrão de candle por vela (+1 alta, −1 baixa, 0 neutro)."""
+    velas = patterns.detect_candles(df)
+    mapa = {"alta": 1, "baixa": -1, "neutro": 0}
+    s = pd.Series(0, index=df.index, dtype=float)
+    if len(velas):
+        # mais de um padrão na mesma vela: soma os vieses
+        b = velas["vies"].map(mapa).groupby(level=0).sum()
+        s.loc[b.index] = np.sign(b.to_numpy())
+    return s
+
+
+def tech_position(df: pd.DataFrame) -> pd.Series:
+    """Posição da estratégia técnica: sinal do placar de indicadores + padrões.
+
+    Cada componente vota −1/0/+1 com base SÓ no passado (sem olhar o futuro);
+    a posição é o sinal da soma. +1 comprado, −1 vendido, 0 fora.
+    """
+    close = df["close"]
+    r = patterns.rsi(close)
+    m = patterns.macd(close)
+    bb = patterns.bollinger(close)
+    ef, es = patterns.ema(close, 9), patterns.ema(close, 21)
+    score = (
+        ((r < 30).astype(int) - (r > 70).astype(int))
+        + np.sign(m["hist"]).fillna(0)
+        + np.sign(ef - es).fillna(0)
+        + ((close < bb["baixa"]).astype(int) - (close > bb["alta"]).astype(int))
+        + candle_bias(df)
+    )
+    return pd.Series(np.sign(score.to_numpy()), index=df.index)
+
+
+def _bars_por_ano(idx: pd.DatetimeIndex) -> float:
+    """Quantas velas cabem num ano (p/ anualizar o Sharpe)."""
+    passo = idx[-1] - idx[-2]
+    return pd.Timedelta("365.25D") / passo
+
+
+@dataclass
+class Estrategia:
+    nome: str
+    retorno: float  # retorno total líquido (após taxa)
+    retorno_bruto: float  # antes da taxa (mede o "edge" do sinal)
+    sharpe: float  # anualizado, líquido
+    acerto: float  # % de acerto direcional bruto (entre as posicionadas)
+    trades: int  # nº de mudanças de posição (cada uma paga taxa)
+    equity: pd.Series  # curva de capital líquida (base 1.0)
+
+
+def _avalia(nome: str, pos: pd.Series, ret: pd.Series, fee: float, ppa: float) -> Estrategia:
+    """Aplica uma posição aos retornos, desconta a taxa no giro e mede o resultado."""
+    bruto = pos.shift(1).fillna(0) * ret
+    giro = pos.diff().abs().fillna(0)
+    liq = bruto - fee * giro
+    equity = (1 + liq).cumprod()
+    pos_bruto = bruto[pos.shift(1).fillna(0) != 0]
+    sharpe = (liq.mean() / liq.std() * np.sqrt(ppa)) if liq.std() > 0 else 0.0
+    return Estrategia(
+        nome=nome,
+        retorno=float(equity.iloc[-1] - 1),
+        retorno_bruto=float((1 + bruto).cumprod().iloc[-1] - 1),
+        sharpe=float(sharpe),
+        acerto=float((pos_bruto > 0).mean()) if len(pos_bruto) else float("nan"),
+        trades=int((giro > 0).sum()),
+        equity=equity,
+    )
+
+
+def backtest_estrategias(df: pd.DataFrame, fee: float = 0.001) -> list[Estrategia]:
+    """Compara a estratégia técnica com baselines (comprar/segurar, reversão).
+
+    `fee` é a taxa por operação (fração). Reversão = aposta contra a última vela
+    (baseline natural quando o diagnóstico aponta reversão à média).
+    """
+    close = df["close"]
+    ret = close.pct_change().fillna(0)
+    ppa = _bars_por_ano(df.index)
+    sinal_rev = -np.sign(ret)  # contra o último movimento
+    return [
+        _avalia("Técnica (padrões)", tech_position(df), ret, fee, ppa),
+        _avalia("Comprar e segurar", pd.Series(1.0, index=df.index), ret, 0.0, ppa),
+        _avalia("Reversão (1 vela)", pd.Series(sinal_rev, index=df.index), ret, fee, ppa),
+    ]
