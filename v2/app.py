@@ -877,9 +877,10 @@ def render_decisao(cfg: Cfg):
         )
         st.dataframe(tab, hide_index=True, width="stretch")
         st.caption(
-            f"Janela: {r['n']:,} velas Δ{cfg.delta} · funil exposto {r['exposto']:.0%} do tempo. "
-            "O valor do funil é **preservar capital** (ficar fora quando não há edge), "
-            "não bater o buy-and-hold em mercado de alta."
+            f"Janela: {r['n']:,} velas Δ{cfg.delta} · funil exposto {r['exposto']:.0%} do "
+            f"tempo · holding mín. ~{max(2, cfg.horizon // 5)} velas (corta giro/taxa). "
+            "O valor do funil é **preservar capital + cortar turnover**; o `min_hold` "
+            "específico é in-sample a esta janela, mas reduzir giro ajuda de forma robusta."
         )
 
 

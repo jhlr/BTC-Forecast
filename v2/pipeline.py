@@ -177,6 +177,20 @@ def decide(
     )
 
 
+def _aplica_min_hold(side: np.ndarray, m: int) -> np.ndarray:
+    """Mantém a posição por >= m velas após entrar (reduz giro/taxa)."""
+    out = side.copy()
+    cur, desde = 0.0, -(10**9)
+    for i in range(len(side)):
+        if np.sign(side[i]) == np.sign(cur) or (i - desde) >= m:
+            if np.sign(side[i]) != np.sign(cur):
+                cur, desde = side[i], i
+            else:
+                cur = side[i]  # mesmo lado: atualiza magnitude (vol target)
+        out[i] = cur
+    return out
+
+
 def backtest_pipeline(
     pipe,
     close: pd.Series,
@@ -188,6 +202,7 @@ def backtest_pipeline(
     fee: float = 0.001,
     vr_k: int = 8,
     vol_target: bool = True,
+    min_hold: int | None = None,
 ) -> dict:
     """Walk-forward do funil: o gated bate comprar-e-segurar líquido?
 
@@ -195,7 +210,12 @@ def backtest_pipeline(
     em cada vela, aplicando as MESMAS portas (regime, confluência técnica, custo).
     Posição = lado do modelo só quando todas as portas passam; senão fica fora.
     `vol_target` escala a posição por volatility targeting (Sharpe ↑).
+    `min_hold` segura a posição por ≥N velas p/ cortar giro (taxa). Default
+    ~horizonte/5: medido, reduzir o giro vira o líquido de negativo p/ positivo
+    e derruba o drawdown (o edge existia no bruto, a taxa que comia).
     """
+    if min_hold is None:
+        min_hold = max(2, horizon // 5)
     vals = close.to_numpy()
     fim = len(vals) - 1  # precisa de t+1 p/ o retorno realizado
     inicio = max(context, fim - n_windows)
@@ -210,6 +230,8 @@ def backtest_pipeline(
     regime_ok = classic.variance_ratio(close, k=vr_k).leitura != "passeio aleatório"
     concorda = (model_side == tech) & (tech != 0)
     side = np.where(gate_cost & concorda & regime_ok, model_side, 0.0)
+    if min_hold > 0:
+        side = _aplica_min_hold(side, min_hold)  # reduz giro -> menos taxa
     if vol_target:
         side = side * classic.vol_target_scale(close).to_numpy()[ends]
 
