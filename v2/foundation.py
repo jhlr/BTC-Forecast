@@ -12,6 +12,8 @@ a MPS varia entre eles).
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import os
 import sys
 
@@ -19,6 +21,21 @@ import numpy as np
 import torch
 
 DEVICE = "cpu"
+
+
+@contextlib.contextmanager
+def _logging_at(level: str):
+    """Eleva o nível do root logger no bloco (alguns modelos logam INFO de
+    download/load no root). Só afeta verbosidade — não esconde avisos/erros."""
+    root = logging.getLogger()
+    antes = root.level
+    root.setLevel(getattr(logging, level))
+    try:
+        yield
+    finally:
+        root.setLevel(antes)
+
+
 CTX_CAP = 512  # contexto máx. p/ estes modelos (suficiente p/ comparar no gráfico)
 
 # nome público -> identificador no HuggingFace
@@ -52,20 +69,26 @@ def _as_out(q_hxq: np.ndarray):
 # TimesFM 2.5 (Google) — quantis nativos (deciles)
 # --------------------------------------------------------------------------- #
 class _TimesFM:
+    PATCH = 128  # output patch do TimesFM 2.5: max_horizon precisa ser múltiplo disto
+
     def __init__(self, max_context: int, max_horizon: int):
         import timesfm
 
-        self.h_max = max_horizon
-        self.m = timesfm.TimesFM_2p5_200M_torch.from_pretrained(FOUND_REPOS["timesfm"])
-        self.m.compile(
-            timesfm.ForecastConfig(
-                max_context=max_context,
-                max_horizon=max_horizon,
-                normalize_inputs=True,
-                use_continuous_quantile_head=True,
-                fix_quantile_crossing=True,
+        self.h_max = max_horizon  # cap real das previsões (ex.: 64)
+        # compila com um múltiplo de 128 p/ não cair no override interno (que loga
+        # INFO); previsões <= h_max seguem válidas.
+        comp_h = -(-max_horizon // self.PATCH) * self.PATCH
+        with _logging_at("WARNING"):  # evita o INFO de download/load no console
+            self.m = timesfm.TimesFM_2p5_200M_torch.from_pretrained(FOUND_REPOS["timesfm"])
+            self.m.compile(
+                timesfm.ForecastConfig(
+                    max_context=max_context,
+                    max_horizon=comp_h,
+                    normalize_inputs=True,
+                    use_continuous_quantile_head=True,
+                    fix_quantile_crossing=True,
+                )
             )
-        )
 
     def predict_quantiles(self, context, prediction_length, quantile_levels):
         h = min(prediction_length, self.h_max)
