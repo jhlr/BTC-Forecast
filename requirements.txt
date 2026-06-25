@@ -16,8 +16,10 @@ uni2ts          # Moirai
 lag-llama
 granite-tsfm    # TTM (tsfm_public)
 
-# compat: lightning/gluonts (Lag-Llama, Moirai) ainda usam pkg_resources
-setuptools<81
+# compat: lightning 2.1.x (travado <2.2 pelo gluonts) usa pkg_resources, removido
+# no setuptools 81. O 80.0.0 ainda tem pkg_resources e, ao contrário do 80.10.x,
+# emite só DeprecationWarning (oculto por padrão) em vez do UserWarning visível.
+setuptools==80.0.0
 
 # formatação
 black
