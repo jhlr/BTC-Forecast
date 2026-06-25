@@ -160,6 +160,58 @@ def _patch_gluonts_freq():
     lag._btc_freq_patched = True
 
 
+# lags do Lag-Llama com os aliases ATUAIS do pandas (mesmos lags do default
+# ["Q","M","W","D","H","T","S"], sem disparar a depreciação de 'S'/'H'/'T')
+LAGS_SEQ = ["QE", "ME", "W", "D", "h", "min", "s"]
+
+
+def _patch_gluonts_indexing():
+    """Corrige `slice_along_dim` do gluonts.torch.util: ele indexa o tensor com uma
+    LISTA (`a[idx]`), depreciado no torch (vira erro no 2.9). Troca por `a[tuple(idx)]`.
+    Só é chamado internamente no util.py (pela global do módulo), então o patch pega.
+    """
+    import gluonts.torch.util as gu
+
+    if getattr(gu, "_btc_idx_patched", False):
+        return
+
+    def slice_along_dim(a, dim, slice_):
+        idx = [slice(None)] * len(a.shape)
+        idx[dim] = slice_
+        return a[tuple(idx)]
+
+    gu.slice_along_dim = slice_along_dim
+    gu._btc_idx_patched = True
+
+
+# aliases de offset depreciados no pandas 2.2 -> atuais (mesma classe de offset)
+_OFFSET_ATUAL = {"H": "h", "T": "min", "S": "s", "L": "ms", "U": "us", "N": "ns"}
+
+
+def _patch_lagllama_timefeat():
+    """O Lag-Llama chama `time_features_from_frequency_str("S")` (alias depreciado),
+    disparando o FutureWarning de 'S'. Traduz o alias p/ o atual ('s') antes da
+    chamada — mesma classe de offset (Second), mesmas features, sem aviso.
+    """
+    import re
+
+    import lag_llama.gluon.estimator as est
+
+    if getattr(est, "_btc_tf_patched", False):
+        return
+    orig = est.time_features_from_frequency_str
+
+    def modern(freq):
+        m = re.match(r"^(\d*)([A-Za-z]+)$", str(freq))
+        if not m:
+            return orig(freq)
+        n, unit = m.groups()
+        return orig(n + _OFFSET_ATUAL.get(unit, unit))
+
+    est.time_features_from_frequency_str = modern
+    est._btc_tf_patched = True
+
+
 class _LagLlama:
     def __init__(self, context_length: int, prediction_length: int, freq: str):
         from huggingface_hub import hf_hub_download
@@ -168,6 +220,8 @@ class _LagLlama:
             from lag_llama.gluon.estimator import LagLlamaEstimator
 
         _patch_gluonts_freq()
+        _patch_gluonts_indexing()
+        _patch_lagllama_timefeat()
         self.c = min(context_length, CTX_CAP)
         self.h = prediction_length
         self.freq = freq
@@ -184,6 +238,7 @@ class _LagLlama:
                 n_head=ea["n_head"],
                 scaling=ea["scaling"],
                 time_feat=ea["time_feat"],
+                lags_seq=LAGS_SEQ,
                 nonnegative_pred_samples=True,
                 num_parallel_samples=100,
                 batch_size=1,
