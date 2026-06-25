@@ -165,6 +165,7 @@ class Cfg:
     custo: float
     ta: bool
     decisao: bool
+    conjunto: bool
     live: bool
     every: int
 
@@ -274,6 +275,10 @@ def build_sidebar() -> Cfg:
                     help="roda Chronos + 4 foundation models e as 4 portas; "
                     "pesado (CPU), cacheado por config",
                 )
+                conjunto = st.toggle(
+                    "🔗 Análise conjunta (cross-asset)",
+                    help="desempenho relativo, correlação e lead-lag entre os ativos baixados",
+                )
 
             with st.expander("🔴 Tempo real"):
                 live = st.toggle("Ligar tempo real (Binance)")
@@ -296,6 +301,7 @@ def build_sidebar() -> Cfg:
         custo,
         ta,
         decisao,
+        conjunto,
         live,
         every,
     )
@@ -914,6 +920,107 @@ def render_decisao(cfg: Cfg):
         )
 
 
+@st.cache_data(show_spinner="🔗 Analisando os ativos em conjunto...")
+def conjunto_cached(ativos, delta, base):
+    closes = multiasset.load_closes(ativos, delta)
+    if closes.empty or base not in closes.columns:
+        return None
+    return {
+        "closes": closes,
+        "rebased": multiasset.rebased(closes),
+        "corr": multiasset.correlation(closes),
+        "rcorr": multiasset.rolling_corr(closes, base, window=200),
+        "leadlag": multiasset.lead_lag(closes, base, max_lag=6),
+    }
+
+
+def render_conjunto(cfg: Cfg):
+    """🔗 Cross-asset: desempenho relativo, correlação, correlação móvel, lead-lag."""
+    st.subheader("🔗 Análise conjunta (cross-asset)")
+    ativos = multiasset.disponiveis()
+    if len(ativos) < 2:
+        st.info("Baixe mais ativos (ETH/BNB/SOL/Sonic) para a análise conjunta.")
+        return
+    r = conjunto_cached(ativos, cfg.delta, cfg.asset)
+    if r is None:
+        return
+    reb = r["rebased"]
+    st.caption(
+        f"Janela comum: {reb.index[0]:%d/%m/%y} → {reb.index[-1]:%d/%m/%y} · "
+        f"Δ{cfg.delta} · {len(reb):,} velas (limitada pelo ativo mais novo)."
+    )
+
+    # desempenho relativo (rebase 100)
+    fig = go.Figure()
+    for i, a in enumerate(reb.columns):
+        cor = "#f7931a" if a == "BTC" else PALETA[i % len(PALETA)]
+        largura = 2.5 if a == cfg.asset else 1.3
+        fig.add_trace(
+            go.Scatter(x=reb.index, y=reb[a], name=a, line=dict(color=cor, width=largura))
+        )
+    fig.add_hline(y=100, line=dict(color="#9e9e9e", width=0.7, dash="dot"))
+    fig.update_layout(
+        height=340,
+        margin=dict(t=30, b=10),
+        title="Desempenho relativo (base 100 no início da janela)",
+        yaxis_title="índice",
+        legend=dict(orientation="h", y=1.08, x=0),
+        uirevision="conj",
+    )
+    st.plotly_chart(fig, width="stretch", key="conj_perf")
+
+    c1, c2, c3 = st.columns(3)
+    for col, a in zip([c1, c2, c3], reb.columns[:3]):
+        col.metric(f"{a} no período", f"{reb[a].iloc[-1] - 100:+.0f}%")
+
+    # correlação (heatmap) + correlação móvel vs ativo selecionado
+    g1, g2 = st.columns(2)
+    corr = r["corr"]
+    hm = go.Figure(
+        go.Heatmap(
+            z=corr.values,
+            x=list(corr.columns),
+            y=list(corr.index),
+            colorscale="RdBu",
+            zmid=0,
+            zmin=-1,
+            zmax=1,
+            text=corr.round(2).values,
+            texttemplate="%{text}",
+        )
+    )
+    hm.update_layout(height=300, margin=dict(t=30, b=10), title="Correlação dos retornos")
+    g1.plotly_chart(hm, width="stretch", key="conj_corr")
+
+    rc = r["rcorr"]
+    fig2 = go.Figure()
+    for i, a in enumerate(rc.columns):
+        fig2.add_trace(
+            go.Scatter(
+                x=rc.index, y=rc[a], name=a, line=dict(color=PALETA[i % len(PALETA)], width=1)
+            )
+        )
+    fig2.update_layout(
+        height=300,
+        margin=dict(t=30, b=10),
+        title=f"Correlação móvel vs {cfg.asset} (janela 200)",
+        yaxis_title="correlação",
+        legend=dict(orientation="h", y=1.12, x=0),
+        uirevision="conj",
+    )
+    g2.plotly_chart(fig2, width="stretch", key="conj_rcorr")
+
+    # lead-lag: quem antecipa quem (pico da correlação cruzada)
+    ll = r["leadlag"]
+    linhas = []
+    for a in ll.index:
+        k = int(ll.loc[a].idxmax())
+        quem = f"{cfg.asset} lidera" if k > 0 else (f"{a} lidera" if k < 0 else "sincronizados")
+        linhas.append({"par": f"{cfg.asset} × {a}", "defasagem (velas)": k, "leitura": quem})
+    st.caption("Lead–lag (quem antecipa quem, pelo pico da correlação cruzada):")
+    st.dataframe(pd.DataFrame(linhas), hide_index=True, width="stretch")
+
+
 def render_panel(cfg: Cfg):
     """Corpo do fragment: carrega dados, prevê e desenha gráfico + métricas."""
     if cfg.decisao:
@@ -931,6 +1038,9 @@ def render_panel(cfg: Cfg):
     if cfg.ta:
         st.divider()
         render_ta(cfg)
+    if cfg.conjunto:
+        st.divider()
+        render_conjunto(cfg)
 
 
 def main():
