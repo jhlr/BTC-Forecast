@@ -14,6 +14,21 @@ import time
 import pandas as pd
 import requests
 
+# ativos suportados: nome amigável -> símbolo da Binance (Sonic = token "S")
+ASSETS = {
+    "BTC": "BTCUSDT",
+    "ETH": "ETHUSDT",
+    "BNB": "BNBUSDT",
+    "SOL": "SOLUSDT",
+    "Sonic": "SUSDT",
+}
+
+
+def csv_path(asset: str, interval: str = "5m") -> str:
+    """Caminho do CSV base de um ativo (`data/btc_5m_raw.csv`, `data/eth_5m_raw.csv`...)."""
+    return f"data/{asset.lower()}_{interval}_raw.csv"
+
+
 # duração de cada candle em milissegundos, por intervalo da Binance
 _INTERVAL_MS = {
     "1m": 60_000,
@@ -45,8 +60,8 @@ def load_ohlcv(path: str) -> pd.DataFrame:
 
 
 def interval_from_path(path: str) -> str:
-    """Extrai o intervalo do nome do arquivo (btc_5m_raw.csv -> '5m')."""
-    m = re.search(r"btc_([0-9]+[mhd])_", path)
+    """Extrai o intervalo do nome do arquivo (eth_5m_raw.csv -> '5m')."""
+    m = re.search(r"_([0-9]+[mhd])_raw", path)
     return m.group(1) if m else "1h"
 
 
@@ -86,11 +101,11 @@ def resample_ohlcv(df: pd.DataFrame, interval: str) -> pd.DataFrame:
 # --------------------------------------------------------------------------- #
 # Tempo real / download (Binance)
 # --------------------------------------------------------------------------- #
-def fetch_recent(interval: str = "1h", limit: int = 300) -> pd.Series:
+def fetch_recent(interval: str = "1h", limit: int = 300, symbol: str = "BTCUSDT") -> pd.Series:
     """Busca os candles mais recentes (fechamento) ao vivo na Binance."""
     r = requests.get(
         "https://api.binance.com/api/v3/klines",
-        params={"symbol": "BTCUSDT", "interval": interval, "limit": min(limit, 1000)},
+        params={"symbol": symbol, "interval": interval, "limit": min(limit, 1000)},
         timeout=10,
     )
     r.raise_for_status()

@@ -20,9 +20,17 @@ from plotly.subplots import make_subplots
 # streamlit roda este arquivo pelo caminho: adiciona a raiz do projeto ao path
 # para `import v2` funcionar, então importa os módulos do pacote.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from v2 import classic, data, denoise, foundation, models, patterns, pipeline  # noqa: E402
+from v2 import (  # noqa: E402
+    classic,
+    data,
+    denoise,
+    foundation,
+    models,
+    multiasset,
+    patterns,
+    pipeline,
+)
 
-CSV = "data/btc_5m_raw.csv"  # base única; deltas saem por reamostragem
 PALETA = ["#ab47bc", "#26c6da", "#ec407a", "#66bb6a", "#ffa726"]
 
 
@@ -31,8 +39,9 @@ PALETA = ["#ab47bc", "#26c6da", "#ec407a", "#66bb6a", "#ffa726"]
 # recalcula o Chronos; repetir combinação é instantâneo. Ao vivo NÃO usa cache.
 # --------------------------------------------------------------------------- #
 @st.cache_resource(show_spinner="Carregando modelo Chronos...")
-def get_pipeline():
-    return models.load_pipeline()
+def get_pipeline(asset: str = "BTC"):
+    # o finetune é específico do BTC; outros ativos usam o base zero-shot
+    return models.load_pipeline() if asset == "BTC" else models.load_pipeline(models.MODELO)
 
 
 @st.cache_resource(show_spinner="Carregando modelo zero-shot...")
@@ -67,49 +76,52 @@ def get_ohlcv(path: str):
 
 
 @st.cache_data(show_spinner=False)
-def serie(delta: str):
-    s = get_series(CSV)
+def serie(asset: str, delta: str):
+    s = get_series(data.csv_path(asset))
     return s if delta == "5m" else data.resample_series(s, delta)
 
 
 @st.cache_data(show_spinner=False)
-def serie_proc(delta: str, metodo: str, win: int):
+def serie_proc(asset: str, delta: str, metodo: str, win: int):
     """Série do delta com redução de ruído aplicada (ou crua se 'nenhuma')."""
-    return denoise.denoise(serie(delta), metodo, win)
+    return denoise.denoise(serie(asset, delta), metodo, win)
 
 
 @st.cache_data(show_spinner=False)
-def ohlcv(delta: str):
-    df = get_ohlcv(CSV)
+def ohlcv(asset: str, delta: str):
+    df = get_ohlcv(data.csv_path(asset))
     return df if delta == "5m" else data.resample_ohlcv(df, delta)
 
 
-def faz_forecast(close, modo, context, horizon, passo, log=False):
+def faz_forecast(asset, close, modo, context, horizon, passo, log=False):
     """Previsão do modelo ativo + nº de velas conhecidas (back)."""
+    pipe = get_pipeline(asset)
     if modo == "Prever futuro":
         back = max(1, round(horizon / 3))  # 1/3 cai sobre dados conhecidos
         fc = models.forecast(
-            get_pipeline(), close, context=context, horizon=horizon, back=back, passo=passo, log=log
+            pipe, close, context=context, horizon=horizon, back=back, passo=passo, log=log
         )
     else:
         back = horizon
-        fc = models.forecast_holdout(
-            get_pipeline(), close, context=context, horizon=horizon, log=log
-        )
+        fc = models.forecast_holdout(pipe, close, context=context, horizon=horizon, log=log)
     return fc, back
 
 
 @st.cache_data(show_spinner="Prevendo...")
-def prever(modo, delta, context, horizon, log, metodo, win):
-    close = serie_proc(delta, metodo, win)
-    return faz_forecast(close, modo, context, horizon, data.step_from_interval(delta), log=log)
+def prever(asset, modo, delta, context, horizon, log, metodo, win):
+    close = serie_proc(asset, delta, metodo, win)
+    return faz_forecast(
+        asset, close, modo, context, horizon, data.step_from_interval(delta), log=log
+    )
 
 
 @st.cache_data(show_spinner="Calibrando banda (conformal adaptativo)...")
-def conformal(delta, context, horizon):
+def conformal(asset, delta, context, horizon):
     """Meia-largura por Adaptive Conformal Inference (ajusta a cobertura online;
     corrige a sub-cobertura perigosa melhor que o split conformal estático)."""
-    return models.conformal_half_aci(get_pipeline(), serie(delta), context=context, horizon=horizon)
+    return models.conformal_half_aci(
+        get_pipeline(asset), serie(asset, delta), context=context, horizon=horizon
+    )
 
 
 def aplica_conformal(fc, half):
@@ -121,11 +133,11 @@ def aplica_conformal(fc, half):
 
 
 @st.cache_data(show_spinner="Prevendo variante...")
-def prever_variante(nome, modo, delta, context, horizon, back):
+def prever_variante(asset, nome, modo, delta, context, horizon, back):
     passo = data.step_from_interval(delta)
     return models.forecast(
         pipeline_de(nome, context, horizon, delta),
-        serie(delta),
+        serie(asset, delta),
         context=context,
         horizon=horizon,
         back=back,
@@ -138,6 +150,7 @@ def prever_variante(nome, modo, delta, context, horizon, back):
 # --------------------------------------------------------------------------- #
 @dataclass
 class Cfg:
+    asset: str
     modo: str
     context: int
     horizon: int
@@ -177,6 +190,10 @@ def build_sidebar() -> Cfg:
     with st.sidebar:
         st.header("Configuração")
         with st.form("config"):
+            ativos = multiasset.disponiveis() or ["BTC"]
+            asset = st.selectbox(
+                "Ativo", ativos, help="cada um tem seu CSV; modelo finetunado só p/ BTC"
+            )
             modo = st.radio("Modo do gráfico", ["Comparar com real (holdout)", "Prever futuro"])
             delta = st.selectbox(
                 "Intervalo entre velas (delta)",
@@ -264,6 +281,7 @@ def build_sidebar() -> Cfg:
 
             st.form_submit_button("Aplicar", width="stretch")
     return Cfg(
+        asset,
         modo,
         context,
         horizon,
@@ -307,27 +325,35 @@ def carrega_close(cfg: Cfg):
     if cfg.live:
         need = max(cfg.n_hist + cfg.horizon, cfg.context + cfg.horizon) + 5
         try:
-            close = data.fetch_recent(cfg.delta, limit=need)
-            salvos = data.append_live(close, f"data/btc_{cfg.delta}_live.csv")
+            close = data.fetch_recent(cfg.delta, limit=need, symbol=data.ASSETS[cfg.asset])
+            salvos = data.append_live(close, f"data/{cfg.asset.lower()}_{cfg.delta}_live.csv")
             st.caption(
-                f"🔴 AO VIVO ({cfg.delta}) · {len(close):,} candles · "
-                f"atualizado {datetime.now():%H:%M:%S} · "
-                f"+{salvos} salvos em data/btc_{cfg.delta}_live.csv"
+                f"🔴 AO VIVO {cfg.asset} ({cfg.delta}) · {len(close):,} candles · "
+                f"atualizado {datetime.now():%H:%M:%S} · +{salvos} salvos"
             )
         except Exception as e:
-            close = serie(cfg.delta)
+            close = serie(cfg.asset, cfg.delta)
             st.warning(f"Falha ao buscar ao vivo ({e}); usando o CSV.")
         close = denoise.denoise(close, cfg.suave, cfg.suave_win)
-        fc, back = faz_forecast(close, cfg.modo, cfg.context, cfg.horizon, passo, log=cfg.log)
+        fc, back = faz_forecast(
+            cfg.asset, close, cfg.modo, cfg.context, cfg.horizon, passo, log=cfg.log
+        )
     else:
-        close = serie_proc(cfg.delta, cfg.suave, cfg.suave_win)
+        close = serie_proc(cfg.asset, cfg.delta, cfg.suave, cfg.suave_win)
         st.caption(
-            f"{len(close):,} velas · Δ {cfg.delta} · contexto cobre "
+            f"{cfg.asset} · {len(close):,} velas · Δ {cfg.delta} · contexto cobre "
             f"{cfg.context * passo} · {close.index[0]:%d/%m %H:%M} → "
             f"{close.index[-1]:%d/%m %H:%M}"
         )
         fc, back = prever(
-            cfg.modo, cfg.delta, cfg.context, cfg.horizon, cfg.log, cfg.suave, cfg.suave_win
+            cfg.asset,
+            cfg.modo,
+            cfg.delta,
+            cfg.context,
+            cfg.horizon,
+            cfg.log,
+            cfg.suave,
+            cfg.suave_win,
         )
     return close, fc, back
 
@@ -337,7 +363,7 @@ def draw_chart(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
     hist = close.iloc[-cfg.n_hist :] if futuro else close.iloc[-(cfg.n_hist + cfg.horizon) :]
     fig = go.Figure()
     if cfg.suave != "nenhuma" and not cfg.live:  # série crua ao fundo p/ comparar
-        cru = serie(cfg.delta).reindex(hist.index)
+        cru = serie(cfg.asset, cfg.delta).reindex(hist.index)
         fig.add_trace(
             go.Scatter(
                 x=cru.index,
@@ -416,7 +442,9 @@ def draw_chart(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
                 passo=data.step_from_interval(cfg.delta),
             )["mid"]
         else:
-            mid = prever_variante(nome, cfg.modo, cfg.delta, cfg.context, cfg.horizon, back)
+            mid = prever_variante(
+                cfg.asset, nome, cfg.modo, cfg.delta, cfg.context, cfg.horizon, back
+            )
         mids.append(mid)
         fig.add_trace(
             go.Scatter(
@@ -641,9 +669,9 @@ def draw_ta_chart(cfg: Cfg, df, velas):
 
 
 @st.cache_data(show_spinner=False)
-def diagnostico(delta: str, k: int):
+def diagnostico(asset: str, delta: str, k: int):
     """VR + ACF da série inteira do delta (cacheado: estatística é cara)."""
-    s = serie(delta)
+    s = serie(asset, delta)
     return classic.variance_ratio(s, k=k), classic.acf(s), classic.acf_conf(s)
 
 
@@ -667,7 +695,7 @@ def draw_acf(a, conf: float):
 def render_diagnostico(cfg: Cfg):
     """C — diagnóstico de previsibilidade: tendência x reversão x passeio aleatório."""
     st.markdown("**Diagnóstico de previsibilidade** (Lo–MacKinlay + ACF)")
-    vr, a, conf = diagnostico(cfg.delta, k=8)
+    vr, a, conf = diagnostico(cfg.asset, cfg.delta, k=8)
     c1, c2, c3 = st.columns(3)
     c1.metric("Razão de variâncias (k=8)", f"{vr.vr:.3f}", help="VR>1 tendência · VR<1 reversão")
     c2.metric("Significância (p)", f"{vr.p:.3f}", "significativo" if vr.p < 0.05 else "não signif.")
@@ -691,8 +719,8 @@ def render_diagnostico(cfg: Cfg):
 
 
 @st.cache_data(show_spinner="Avaliando estratégias...")
-def estrategias(delta: str, n: int, fee: float):
-    return classic.backtest_estrategias(ohlcv(delta).iloc[-n:], fee=fee)
+def estrategias(asset: str, delta: str, n: int, fee: float):
+    return classic.backtest_estrategias(ohlcv(asset, delta).iloc[-n:], fee=fee)
 
 
 def draw_equity(ests):
@@ -723,8 +751,8 @@ def draw_equity(ests):
 def render_estrategias(cfg: Cfg):
     """E — backtest das estratégias (PnL/Sharpe após taxa) usando os padrões."""
     st.markdown("**Estratégia técnica vs. baselines** (PnL/Sharpe após taxa)")
-    n = min(len(ohlcv(cfg.delta)), 20000)
-    ests = estrategias(cfg.delta, n, cfg.custo or 0.001)
+    n = min(len(ohlcv(cfg.asset, cfg.delta)), 20000)
+    ests = estrategias(cfg.asset, cfg.delta, n, cfg.custo or 0.001)
     tabela = pd.DataFrame(
         [
             {
@@ -751,7 +779,7 @@ def render_estrategias(cfg: Cfg):
 def render_ta(cfg: Cfg):
     """Seção de análise técnica: gráfico, sinais e placar de viés (day-trade)."""
     st.subheader("📊 Análise técnica (day-trade)")
-    df = ohlcv(cfg.delta).iloc[-cfg.n_hist :]
+    df = ohlcv(cfg.asset, cfg.delta).iloc[-cfg.n_hist :]
     velas = patterns.detect_candles(df)
     sinais = patterns.read_signals(df)
     v = patterns.verdict(sinais)
@@ -791,33 +819,33 @@ def render_ta(cfg: Cfg):
 
 
 @st.cache_data(show_spinner="🎯 Rodando o funil de decisão (todos os modelos)...")
-def decisao_cached(delta, horizon, context, fee, suave, suave_win):
+def decisao_cached(asset, delta, horizon, context, fee, suave, suave_win):
     """Roda o pipeline com Chronos ativo + os 4 foundation models (cacheado)."""
-    close = serie_proc(delta, suave, suave_win)
+    close = serie_proc(asset, delta, suave, suave_win)
     freq = data.freq_from_interval(delta)
-    fcs = {"chronos": get_pipeline()}
+    fcs = {"chronos": get_pipeline(asset)}
     for nome in foundation.FOUND_REPOS:
         fcs[nome] = get_foundation(nome, context, horizon, freq)
-    half = conformal(delta, context, horizon)
+    half = conformal(asset, delta, context, horizon)
     return pipeline.decide(
         close,
-        ohlcv(delta),
+        ohlcv(asset, delta),
         fcs,
         horizon=horizon,
         context=context,
         fee=fee or 0.001,
         conformal_half=half,
-        close_raw=serie(delta),
+        close_raw=serie(asset, delta),
     )
 
 
 @st.cache_data(show_spinner="📏 Validando o funil (walk-forward)...")
-def validacao_cached(delta, context, horizon, fee, suave, suave_win):
-    close = serie_proc(delta, suave, suave_win)
+def validacao_cached(asset, delta, context, horizon, fee, suave, suave_win):
+    close = serie_proc(asset, delta, suave, suave_win)
     return pipeline.backtest_pipeline(
-        get_pipeline(),
+        get_pipeline(asset),
         close,
-        ohlcv(delta),
+        ohlcv(asset, delta),
         context=context,
         horizon=horizon,
         n_windows=800,
@@ -828,7 +856,9 @@ def validacao_cached(delta, context, horizon, fee, suave, suave_win):
 def render_decisao(cfg: Cfg):
     """🎯 Decisão: veredito único + as 4 portas + dispersão dos modelos."""
     st.subheader("🎯 Decisão (funil: todos os modelos + otimizações)")
-    d = decisao_cached(cfg.delta, cfg.horizon, cfg.context, cfg.custo, cfg.suave, cfg.suave_win)
+    d = decisao_cached(
+        cfg.asset, cfg.delta, cfg.horizon, cfg.context, cfg.custo, cfg.suave, cfg.suave_win
+    )
     cores = {"COMPRAR": "#26a69a", "VENDER": "#ef5350", "FICAR FORA": "#9e9e9e"}
     st.markdown(
         f"<h2 style='color:{cores[d.acao]};margin:0'>{d.acao}"
@@ -861,7 +891,7 @@ def render_decisao(cfg: Cfg):
 
     with st.expander("📏 Validação walk-forward (o funil bate comprar-e-segurar líquido?)"):
         r = validacao_cached(
-            cfg.delta, cfg.context, cfg.horizon, cfg.custo, cfg.suave, cfg.suave_win
+            cfg.asset, cfg.delta, cfg.context, cfg.horizon, cfg.custo, cfg.suave, cfg.suave_win
         )
         tab = pd.DataFrame(
             [
@@ -891,7 +921,7 @@ def render_panel(cfg: Cfg):
         st.divider()
     close, fc, back = carrega_close(cfg)
     if cfg.conformal:
-        fc = aplica_conformal(fc, conformal(cfg.delta, cfg.context, cfg.horizon))
+        fc = aplica_conformal(fc, conformal(cfg.asset, cfg.delta, cfg.context, cfg.horizon))
         st.caption("📐 Banda calibrada por conformal prediction (cobertura empírica ~80%).")
     futuro = cfg.modo == "Prever futuro"
     base = close.iloc[-1] if futuro else close.iloc[-(cfg.horizon + 1)]
@@ -909,9 +939,8 @@ def main():
         "<style>.stDeployButton, .stAppDeployButton{display:none}</style>",
         unsafe_allow_html=True,
     )
-    st.title("₿ Bitcoin — previsão com Chronos (zero-shot)")
-
     cfg = build_sidebar()
+    st.title(f"📈 {cfg.asset} — previsão (Chronos + foundation models)")
     # fragment com run_every dinâmico: no tempo real só o painel re-roda no timer
     st.fragment(run_every=cfg.every if cfg.live else None)(render_panel)(cfg)
 
