@@ -172,6 +172,7 @@ class Cfg:
     ta: bool
     decisao: bool
     conjunto: bool
+    lab: bool
     live: bool
     every: int
 
@@ -290,6 +291,10 @@ def build_sidebar() -> Cfg:
                     "🔗 Análise conjunta (cross-asset)",
                     help="desempenho relativo, correlação e lead-lag entre os ativos baixados",
                 )
+                lab = st.toggle(
+                    "🧪 Laboratório de backtest",
+                    help="testa o funil variando timeframe/horizonte/holding, com gráficos",
+                )
 
             with st.expander("🔴 Tempo real"):
                 live = st.toggle("Ligar tempo real (Binance)")
@@ -313,6 +318,7 @@ def build_sidebar() -> Cfg:
         ta,
         decisao,
         conjunto,
+        lab,
         live,
         every,
     )
@@ -873,6 +879,140 @@ def validacao_cached(asset, delta, context, horizon, fee, suave, suave_win):
     )
 
 
+@st.cache_data(show_spinner="🧪 Rodando o backtest (walk-forward)...")
+def lab_backtest(asset, delta, horizon, min_hold, n_windows, n_periods, fee):
+    """Funil vs segurar em N períodos históricos consecutivos (robustez)."""
+    close_full, df_full = serie(asset, delta), ohlcv(asset, delta)
+    pipe = get_pipeline(asset)
+    res = []
+    for i in range(n_periods):
+        back = i * n_windows
+        n = len(close_full) - back
+        if n < n_windows + 600:
+            break
+        c, d = close_full.iloc[:n], df_full.iloc[:n]
+        r = pipeline.backtest_pipeline(
+            pipe,
+            c,
+            d,
+            context=512,
+            horizon=horizon,
+            n_windows=n_windows,
+            fee=fee or 0.001,
+            min_hold=min_hold,
+        )
+        g, bh = r["estrategias"]
+        res.append(
+            {
+                "período (fim)": f"{c.index[-1]:%d/%m/%y}",
+                "funil": g.retorno,
+                "segurar": bh.retorno,
+                "maxDD funil": g.max_dd,
+                "exposto": r["exposto"],
+                "trades": g.trades,
+                "eq_funil": g.equity,
+                "eq_seg": bh.equity,
+            }
+        )
+    return res
+
+
+DELTAS = ["5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"]
+
+
+def render_lab(cfg: Cfg):
+    """🧪 Laboratório: testa o funil variando timeframe/horizonte/holding ao vivo."""
+    st.subheader("🧪 Laboratório de backtest (funil vs segurar)")
+    st.caption(
+        f"Ativo/par: **{cfg.asset}**. Ajuste e clique em Rodar — cada período é uma "
+        "janela histórica consecutiva (robustez). Pesado: roda o modelo em N janelas."
+    )
+    with st.form("lab"):
+        a, b, c = st.columns(3)
+        delta = a.selectbox("Timeframe", DELTAS, index=DELTAS.index(cfg.delta))
+        horizon = b.slider("Horizonte (velas)", 8, 64, min(cfg.horizon, 64), 4)
+        min_hold = c.slider("Holding mín. (velas)", 0, 144, max(2, horizon // 5), 1)
+        d, e, f = st.columns(3)
+        n_windows = d.slider("Janelas/período", 600, 6000, 2400, 200)
+        n_periods = e.slider("Períodos históricos", 1, 4, 3)
+        f.metric("Taxa/operação", f"{(cfg.custo or 0.001):.2%}")
+        rodar = st.form_submit_button("▶️ Rodar backtest", width="stretch")
+    if rodar:
+        st.session_state["lab"] = (delta, horizon, min_hold, n_windows, n_periods)
+    p = st.session_state.get("lab")
+    if not p:
+        st.info("Ajuste os parâmetros e clique em **Rodar backtest**.")
+        return
+    res = lab_backtest(cfg.asset, *p, cfg.custo)
+    if not res:
+        st.warning("Dados insuficientes p/ esses parâmetros.")
+        return
+
+    # barras funil vs segurar por período
+    fig = go.Figure()
+    fig.add_bar(
+        x=[r["período (fim)"] for r in res],
+        y=[r["funil"] for r in res],
+        name="Funil (gated)",
+        marker_color="#42a5f5",
+    )
+    fig.add_bar(
+        x=[r["período (fim)"] for r in res],
+        y=[r["segurar"] for r in res],
+        name="Segurar (buy&hold)",
+        marker_color="#f7931a",
+    )
+    fig.add_hline(y=0, line=dict(color="#9e9e9e", width=0.7))
+    fig.update_layout(
+        height=300,
+        margin=dict(t=30, b=10),
+        barmode="group",
+        yaxis_title="retorno líquido",
+        yaxis_tickformat=".0%",
+        legend=dict(orientation="h", y=1.1, x=0),
+        title=f"{cfg.asset} · Δ{p[0]} · h={p[1]} · holding≥{p[2]} velas",
+    )
+    st.plotly_chart(fig, width="stretch", key="lab_bars")
+
+    tab = pd.DataFrame(
+        [
+            {
+                "período (fim)": r["período (fim)"],
+                "funil": f"{r['funil']:+.1%}",
+                "segurar": f"{r['segurar']:+.1%}",
+                "maxDD funil": f"{r['maxDD funil']:.1%}",
+                "exposto": f"{r['exposto']:.0%}",
+                "trades": r["trades"],
+            }
+            for r in res
+        ]
+    )
+    st.dataframe(tab, hide_index=True, width="stretch")
+
+    # curva de capital do período mais recente
+    r0 = res[0]
+    eqf, eqs = r0["eq_funil"], r0["eq_seg"]
+    fig2 = go.Figure()
+    fig2.add_trace(go.Scatter(x=eqf.index, y=eqf.values, name="Funil", line=dict(color="#42a5f5")))
+    fig2.add_trace(
+        go.Scatter(x=eqs.index, y=eqs.values, name="Segurar", line=dict(color="#f7931a"))
+    )
+    fig2.add_hline(y=1.0, line=dict(color="#9e9e9e", width=0.7, dash="dot"))
+    fig2.update_layout(
+        height=280,
+        margin=dict(t=30, b=10),
+        title="Capital no período mais recente (base 1.0)",
+        legend=dict(orientation="h", y=1.12, x=0),
+    )
+    st.plotly_chart(fig2, width="stretch", key="lab_eq")
+
+    venceu = sum(r["funil"] > r["segurar"] for r in res)
+    st.caption(
+        f"Funil venceu segurar em **{venceu}/{len(res)}** períodos · "
+        "no curto prazo (5m/15m) costuma perder; 1h com horizonte alto é onde teve edge."
+    )
+
+
 def render_decisao(cfg: Cfg):
     """🎯 Decisão: veredito único + as 4 portas + dispersão dos modelos."""
     st.subheader("🎯 Decisão (funil: todos os modelos + otimizações)")
@@ -1087,6 +1227,9 @@ def render_panel(cfg: Cfg):
     if cfg.conjunto:
         st.divider()
         render_conjunto(cfg)
+    if cfg.lab:
+        st.divider()
+        render_lab(cfg)
 
 
 def main():
