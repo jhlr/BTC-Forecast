@@ -198,12 +198,14 @@ def build_sidebar() -> Cfg:
         st.header("Configuração")
         with st.form("config"):
             ativos = multiasset.disponiveis() or ["BTC"]
-            pares = [f"{a}/BTC" for a in ativos if a != "BTC"]  # pairs trade vs BTC
-            asset = st.selectbox(
-                "Ativo / par",
-                ativos + pares,
-                help="par X/BTC = pairs trade: COMPRAR = trocar BTC por X (X supera o BTC)",
+            num = st.selectbox("Ativo", ativos, help="o que analisar/prever")
+            den = st.selectbox(
+                "Denominador (par relativo)",
+                ["—"] + ativos,
+                help="opcional: razão Ativo/Denominador (ex.: ETH/SOL). "
+                "COMPRAR = sobreponderar o Ativo vs o Denominador (pairs trade, mercado-neutro)",
             )
+            asset = f"{num}/{den}" if den not in ("—", num) else num
             modo = st.radio("Modo do gráfico", ["Comparar com real (holdout)", "Prever futuro"])
             delta = st.selectbox(
                 "Intervalo entre velas (delta)",
