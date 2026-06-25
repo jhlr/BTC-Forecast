@@ -28,7 +28,7 @@ O 1º argumento é a operação:
 
 ```bash
 python -m v2 run                  # app Streamlit (porta 8500)
-python -m v2 make --interval 5m --start 2017-08-17   # baixa candles da Binance
+python -m v2 make --asset BTC --interval 5m --start 2017-08-17   # baixa candles (BTC/ETH/BNB/SOL/Sonic)
 python -m v2 tune --csv data/btc_5m_raw.csv --context 2048 --lr 1e-4   # fine-tuning
 python -m v2 bt --csv data/btc_5m_raw.csv --windows 3000   # backtest direcional
 python -m v2 base --csv data/btc_5m_raw.csv              # registra o base no MLflow
@@ -56,14 +56,16 @@ v2/
   data.py       IO / Binance / reamostragem   __main__.py   python -m v2 -> cli
   models.py     Chronos: load/forecast/backtest/conformal
   foundation.py TimesFM · Moirai · Lag-Llama · TTM (mesma interface)
+  pipeline.py   funil de decisão (todos os modelos + portas + sizing)
   patterns.py   análise técnica (RSI/MACD/candles/S-R + placar)
-  classic.py    diagnóstico (variance ratio/ACF) + estratégia/PnL
+  classic.py    diagnóstico (variance ratio/ACF) + estratégia/PnL + risco
   denoise.py    redução de ruído (EMA/mediana/SMA/Savitzky-Golay)
+  multiasset.py análise conjunta (correlação, lead-lag, desempenho relativo)
   training.py   finetune do Chronos (sem treino do zero)
   registry.py   snapshots locais + MLflow
   app.py        Streamlit + Plotly
-data/    CSVs (base 5m; deltas via reamostragem)
-models/  chronos-btc (ativo) · chronos-base · chronos-best · chronos-temp
+data/    CSVs por ativo (btc/eth/bnb/sol/sonic _5m_raw.csv; deltas via reamostragem)
+models/  chronos-btc (ativo, finetune só do BTC) · chronos-base/best/temp
 docs/    PROJETO.md — documentação completa
 ```
 
