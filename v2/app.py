@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 import pandas as pd
@@ -77,6 +77,9 @@ def get_ohlcv(path: str):
 
 @st.cache_data(show_spinner=False)
 def serie(asset: str, delta: str):
+    if "/" in asset:  # par relativo (ex.: ETH/BTC): razão das duas séries
+        alt, base = asset.split("/")
+        return multiasset.pair_close(serie(alt, delta), serie(base, delta))
     s = get_series(data.csv_path(asset))
     return s if delta == "5m" else data.resample_series(s, delta)
 
@@ -89,6 +92,9 @@ def serie_proc(asset: str, delta: str, metodo: str, win: int):
 
 @st.cache_data(show_spinner=False)
 def ohlcv(asset: str, delta: str):
+    if "/" in asset:  # OHLCV da razão alt/base
+        alt, base = asset.split("/")
+        return multiasset.pair_ohlcv(ohlcv(alt, delta), ohlcv(base, delta))
     df = get_ohlcv(data.csv_path(asset))
     return df if delta == "5m" else data.resample_ohlcv(df, delta)
 
@@ -192,8 +198,11 @@ def build_sidebar() -> Cfg:
         st.header("Configuração")
         with st.form("config"):
             ativos = multiasset.disponiveis() or ["BTC"]
+            pares = [f"{a}/BTC" for a in ativos if a != "BTC"]  # pairs trade vs BTC
             asset = st.selectbox(
-                "Ativo", ativos, help="cada um tem seu CSV; modelo finetunado só p/ BTC"
+                "Ativo / par",
+                ativos + pares,
+                help="par X/BTC = pairs trade: COMPRAR = trocar BTC por X (X supera o BTC)",
             )
             modo = st.radio("Modo do gráfico", ["Comparar com real (holdout)", "Prever futuro"])
             delta = st.selectbox(
@@ -328,6 +337,9 @@ def compute_stats(fc, base: float, custo: float) -> Stats:
 def carrega_close(cfg: Cfg):
     """Devolve (close, fc, back). Ao vivo busca dado fresco; CSV usa cache."""
     passo = data.step_from_interval(cfg.delta)
+    if cfg.live and "/" in cfg.asset:  # pares não têm ticker único na Binance
+        cfg = replace(cfg, live=False)
+        st.caption("ℹ️ Tempo real indisponível para pares relativos; usando o CSV.")
     if cfg.live:
         need = max(cfg.n_hist + cfg.horizon, cfg.context + cfg.horizon) + 5
         try:
@@ -866,11 +878,26 @@ def render_decisao(cfg: Cfg):
         cfg.asset, cfg.delta, cfg.horizon, cfg.context, cfg.custo, cfg.suave, cfg.suave_win
     )
     cores = {"COMPRAR": "#26a69a", "VENDER": "#ef5350", "FICAR FORA": "#9e9e9e"}
+    if "/" in cfg.asset:  # par relativo: traduz a ação p/ rotação
+        alt, base = cfg.asset.split("/")
+        rotulo = {
+            "COMPRAR": f"SOBREPONDERAR {alt} (trocar {base} → {alt})",
+            "VENDER": f"PREFERIR {base} (trocar {alt} → {base})",
+            "FICAR FORA": "SEM PREFERÊNCIA (manter)",
+        }[d.acao]
+    else:
+        rotulo = d.acao
     st.markdown(
-        f"<h2 style='color:{cores[d.acao]};margin:0'>{d.acao}"
+        f"<h2 style='color:{cores[d.acao]};margin:0'>{rotulo}"
         f"<span style='font-size:0.5em;color:#888'> · {d.regime}</span></h2>",
         unsafe_allow_html=True,
     )
+    if "/" in cfg.asset:
+        st.caption(
+            "Pairs trade: a previsão é sobre a **razão** — mercado-neutro (não depende "
+            "do BTC subir/cair, só de quem rende mais). Reversão à média no diagnóstico "
+            "= setup clássico de pairs (comprar a razão baixa, vender a alta)."
+        )
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Movimento esperado", f"{d.move_esp:+.2%}", help="mediana do ensemble")
     c2.metric("Tamanho (por vol.)", f"{d.tamanho:.0%}", help="∝ folga sobre a taxa / incerteza")

@@ -54,6 +54,27 @@ def relative_to(closes: pd.DataFrame, base: str = "BTC") -> pd.DataFrame:
     return closes[outros].div(closes[base], axis=0)
 
 
+def pair_close(alt_close: pd.Series, base_close: pd.Series) -> pd.Series:
+    """Série da razão alt/base (ex.: ETH/BTC) alinhada no tempo."""
+    df = pd.concat([alt_close, base_close], axis=1, keys=["a", "b"]).dropna()
+    return (df["a"] / df["b"]).rename("ratio")
+
+
+def pair_ohlcv(alt: pd.DataFrame, base: pd.DataFrame) -> pd.DataFrame:
+    """OHLCV da razão alt/base. A máxima da razão é alt_high/base_low (e vice-versa)."""
+    df = alt.join(base, lsuffix="_a", rsuffix="_b", how="inner").dropna()
+    return pd.DataFrame(
+        {
+            "open": df["open_a"] / df["open_b"],
+            "high": df["high_a"] / df["low_b"],
+            "low": df["low_a"] / df["high_b"],
+            "close": df["close_a"] / df["close_b"],
+            "volume": df["volume_a"],  # volume do alt como proxy
+        },
+        index=df.index,
+    )
+
+
 def rebased(closes: pd.DataFrame) -> pd.DataFrame:
     """Cada série normalizada para 100 no início (compara desempenho relativo)."""
     return closes / closes.iloc[0] * 100
