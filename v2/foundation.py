@@ -12,6 +12,9 @@ a MPS varia entre eles).
 
 from __future__ import annotations
 
+import os
+import sys
+
 import numpy as np
 import torch
 
@@ -109,6 +112,25 @@ class _Moirai:
 # --------------------------------------------------------------------------- #
 # Lag-Llama — probabilístico via gluonts
 # --------------------------------------------------------------------------- #
+class _no_shadow:
+    """O Lag-Llama faz `from data.augmentations...` (import absoluto) e conta com o
+    pacote `data` do site-packages. Mas o Streamlit põe a pasta `v2/` no sys.path,
+    então `import data` acha o nosso `v2/data.py` (e a pasta `data/` de CSVs) e
+    quebra. Remove temporariamente do sys.path os caminhos que ofuscam o `data`
+    do site-packages durante o import do Lag-Llama.
+    """
+
+    def __enter__(self):
+        v2dir = os.path.dirname(os.path.abspath(__file__))
+        root = os.path.dirname(v2dir)
+        ofusca = {v2dir, root, "", os.getcwd()}
+        self.saved = list(sys.path)
+        sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") not in ofusca]
+
+    def __exit__(self, *exc):
+        sys.path[:] = self.saved
+
+
 class _full_load:
     """torch>=2.6 usa weights_only=True por padrão; o checkpoint do Lag-Llama
     (oficial, do HF) guarda hiperparâmetros não-tensores. Restaura o load
@@ -141,7 +163,9 @@ def _patch_gluonts_freq():
 class _LagLlama:
     def __init__(self, context_length: int, prediction_length: int, freq: str):
         from huggingface_hub import hf_hub_download
-        from lag_llama.gluon.estimator import LagLlamaEstimator
+
+        with _no_shadow():  # resolve `from data.augmentations` p/ o site-packages
+            from lag_llama.gluon.estimator import LagLlamaEstimator
 
         _patch_gluonts_freq()
         self.c = min(context_length, CTX_CAP)
