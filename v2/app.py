@@ -921,16 +921,21 @@ def render_decisao(cfg: Cfg):
 
 
 @st.cache_data(show_spinner="🔗 Analisando os ativos em conjunto...")
-def conjunto_cached(ativos, delta, base):
+def conjunto_cached(ativos, delta, base, moeda):
     closes = multiasset.load_closes(ativos, delta)
-    if closes.empty or base not in closes.columns:
+    if closes.empty:
         return None
+    frame = closes if moeda == "USD" else multiasset.relative_to(closes, "BTC")
+    if frame.empty or frame.shape[1] < 2:
+        return None
+    b = base if base in frame.columns else frame.columns[0]  # em BTC, base=alt válido
     return {
-        "closes": closes,
-        "rebased": multiasset.rebased(closes),
-        "corr": multiasset.correlation(closes),
-        "rcorr": multiasset.rolling_corr(closes, base, window=200),
-        "leadlag": multiasset.lead_lag(closes, base, max_lag=6),
+        "rebased": multiasset.rebased(frame),
+        "corr": multiasset.correlation(frame),
+        "rcorr": multiasset.rolling_corr(frame, b, window=200),
+        "leadlag": multiasset.lead_lag(frame, b, max_lag=6),
+        "base": b,
+        "moeda": moeda,
     }
 
 
@@ -941,13 +946,21 @@ def render_conjunto(cfg: Cfg):
     if len(ativos) < 2:
         st.info("Baixe mais ativos (ETH/BNB/SOL/Sonic) para a análise conjunta.")
         return
-    r = conjunto_cached(ativos, cfg.delta, cfg.asset)
+    moeda = st.radio(
+        "Denominação",
+        ["USD", "BTC"],
+        horizontal=True,
+        help="BTC = preço em BTC (ETH/BTC...): tira o beta do mercado e mostra força relativa",
+    )
+    r = conjunto_cached(ativos, cfg.delta, cfg.asset, moeda)
     if r is None:
         return
     reb = r["rebased"]
+    em_btc = moeda == "BTC"
     st.caption(
         f"Janela comum: {reb.index[0]:%d/%m/%y} → {reb.index[-1]:%d/%m/%y} · "
         f"Δ{cfg.delta} · {len(reb):,} velas (limitada pelo ativo mais novo)."
+        + (" · **em BTC**: subir = ganhando do BTC; o BTC some (vira a régua)." if em_btc else "")
     )
 
     # desempenho relativo (rebase 100)
@@ -959,23 +972,26 @@ def render_conjunto(cfg: Cfg):
             go.Scatter(x=reb.index, y=reb[a], name=a, line=dict(color=cor, width=largura))
         )
     fig.add_hline(y=100, line=dict(color="#9e9e9e", width=0.7, dash="dot"))
+    titulo = "Força relativa vs BTC (base 100)" if em_btc else "Desempenho relativo (base 100)"
     fig.update_layout(
         height=340,
         margin=dict(t=30, b=10),
-        title="Desempenho relativo (base 100 no início da janela)",
+        title=titulo,
         yaxis_title="índice",
         legend=dict(orientation="h", y=1.08, x=0),
         uirevision="conj",
     )
     st.plotly_chart(fig, width="stretch", key="conj_perf")
 
-    c1, c2, c3 = st.columns(3)
-    for col, a in zip([c1, c2, c3], reb.columns[:3]):
-        col.metric(f"{a} no período", f"{reb[a].iloc[-1] - 100:+.0f}%")
+    sufixo = " vs BTC" if em_btc else ""
+    cols = st.columns(len(reb.columns))
+    for col, a in zip(cols, reb.columns):
+        col.metric(f"{a}{sufixo}", f"{reb[a].iloc[-1] - 100:+.0f}%")
 
-    # correlação (heatmap) + correlação móvel vs ativo selecionado
+    # correlação (heatmap) + correlação móvel vs a referência
     g1, g2 = st.columns(2)
     corr = r["corr"]
+    titulo_corr = "Correlação dos retornos" + (" (em BTC: sem o beta do mercado)" if em_btc else "")
     hm = go.Figure(
         go.Heatmap(
             z=corr.values,
@@ -989,7 +1005,7 @@ def render_conjunto(cfg: Cfg):
             texttemplate="%{text}",
         )
     )
-    hm.update_layout(height=300, margin=dict(t=30, b=10), title="Correlação dos retornos")
+    hm.update_layout(height=300, margin=dict(t=30, b=10), title=titulo_corr)
     g1.plotly_chart(hm, width="stretch", key="conj_corr")
 
     rc = r["rcorr"]
@@ -1000,10 +1016,11 @@ def render_conjunto(cfg: Cfg):
                 x=rc.index, y=rc[a], name=a, line=dict(color=PALETA[i % len(PALETA)], width=1)
             )
         )
+    base = r["base"]
     fig2.update_layout(
         height=300,
         margin=dict(t=30, b=10),
-        title=f"Correlação móvel vs {cfg.asset} (janela 200)",
+        title=f"Correlação móvel vs {base} (janela 200)",
         yaxis_title="correlação",
         legend=dict(orientation="h", y=1.12, x=0),
         uirevision="conj",
@@ -1015,8 +1032,8 @@ def render_conjunto(cfg: Cfg):
     linhas = []
     for a in ll.index:
         k = int(ll.loc[a].idxmax())
-        quem = f"{cfg.asset} lidera" if k > 0 else (f"{a} lidera" if k < 0 else "sincronizados")
-        linhas.append({"par": f"{cfg.asset} × {a}", "defasagem (velas)": k, "leitura": quem})
+        quem = f"{base} lidera" if k > 0 else (f"{a} lidera" if k < 0 else "sincronizados")
+        linhas.append({"par": f"{base} × {a}", "defasagem (velas)": k, "leitura": quem})
     st.caption("Lead–lag (quem antecipa quem, pelo pico da correlação cruzada):")
     st.dataframe(pd.DataFrame(linhas), hide_index=True, width="stretch")
 

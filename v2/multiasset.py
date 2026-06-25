@@ -41,6 +41,19 @@ def load_closes(assets: list[str], delta: str = "1h") -> pd.DataFrame:
     return pd.DataFrame(series).dropna()
 
 
+def relative_to(closes: pd.DataFrame, base: str = "BTC") -> pd.DataFrame:
+    """Denomina cada ativo em `base` (ex.: ETH/BTC) e remove o próprio base.
+
+    Tira o "beta comum" do base: a série passa a medir **força relativa** (subir
+    = ganhando do BTC). As correlações caem, revelando o co-movimento que NÃO é
+    só o mercado inteiro andando junto.
+    """
+    if base not in closes.columns:
+        return closes
+    outros = [c for c in closes.columns if c != base]
+    return closes[outros].div(closes[base], axis=0)
+
+
 def rebased(closes: pd.DataFrame) -> pd.DataFrame:
     """Cada série normalizada para 100 no início (compara desempenho relativo)."""
     return closes / closes.iloc[0] * 100
