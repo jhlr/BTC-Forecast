@@ -65,7 +65,7 @@ v2/
   registry.py   snapshots locais + MLflow
   app.py        Streamlit + Plotly
 data/    CSVs por ativo (btc/eth/bnb/sol/sonic _5m_raw.csv; deltas via reamostragem)
-models/  chronos-btc (ativo, finetune só do BTC) · chronos-base/best/temp
+models/  cópia local dos modelos (chronos-bolt-small base · timesfm/moirai/lag-llama/ttm)
 docs/    PROJETO.md — documentação completa
 ```
 
