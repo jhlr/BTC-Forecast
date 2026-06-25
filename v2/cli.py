@@ -51,6 +51,7 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     pm = sp.add_parser("make", help="baixa candles da Binance")
+    pm.add_argument("--asset", default="BTC", help="BTC, ETH, BNB, SOL, Sonic")
     pm.add_argument("--interval", default="5m")
     pm.add_argument("--start", help="YYYY-MM-DD (ignora --days)")
     pm.add_argument("--days", type=int, default=30)
@@ -100,7 +101,13 @@ def main(argv: list[str] | None = None) -> None:
     elif args.op == "make":
         from . import data
 
-        data.download(interval=args.interval, days=args.days, start=args.start, out=args.out)
+        symbol = data.ASSETS.get(args.asset, args.asset)
+        out = args.out or data.csv_path(args.asset, args.interval)
+        df = data.fetch_binance_klines(
+            symbol=symbol, interval=args.interval, days=args.days, start=args.start
+        )
+        df.to_csv(out, index=True, index_label="timestamp")
+        print(f"CSV salvo: {out} ({len(df):,} linhas)")
 
     elif args.op == "tune":
         from .training import finetune
