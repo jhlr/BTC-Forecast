@@ -866,7 +866,7 @@ def validacao_cached(asset, delta, context, horizon, fee, suave, suave_win):
         ohlcv(asset, delta),
         context=context,
         horizon=horizon,
-        n_windows=800,
+        n_windows=2000,  # janela maior (a 5m, 800 velas = só ~3 dias)
         fee=fee or 0.001,
     )
 
