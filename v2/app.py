@@ -169,10 +169,7 @@ class Cfg:
     ensemble: bool
     conformal: bool
     custo: float
-    ta: bool
-    decisao: bool
-    conjunto: bool
-    lab: bool
+    painel: str
     live: bool
     every: int
 
@@ -193,9 +190,14 @@ class Stats:
 CTX_MAX, HOR_MAX = 2048, 64  # limites do Chronos-Bolt
 
 
+PAINEIS = ["📈 Previsão", "📊 Técnica", "🎯 Decisão", "🔗 Conjunto", "🧪 Backtest"]
+
+
 def build_sidebar() -> Cfg:
     """Form na sidebar (1 rerun ao aplicar). Seções em expanders; preset máximo."""
     with st.sidebar:
+        painel = st.radio("Painel", PAINEIS, help="só o painel escolhido é calculado")
+        st.divider()
         st.header("Configuração")
         with st.form("config"):
             ativos = multiasset.disponiveis() or ["BTC"]
@@ -277,24 +279,6 @@ def build_sidebar() -> Cfg:
                     )
                     / 100
                 )
-                ta = st.toggle(
-                    "Análise técnica (day-trade)",
-                    value=True,
-                    help="candlestick + RSI/MACD + padrões e placar de viés",
-                )
-                decisao = st.toggle(
-                    "🎯 Decisão (funil c/ todos os modelos)",
-                    help="roda Chronos + 4 foundation models e as 4 portas; "
-                    "pesado (CPU), cacheado por config",
-                )
-                conjunto = st.toggle(
-                    "🔗 Análise conjunta (cross-asset)",
-                    help="desempenho relativo, correlação e lead-lag entre os ativos baixados",
-                )
-                lab = st.toggle(
-                    "🧪 Laboratório de backtest",
-                    help="testa o funil variando timeframe/horizonte/holding, com gráficos",
-                )
 
             with st.expander("🔴 Tempo real"):
                 live = st.toggle("Ligar tempo real (Binance)")
@@ -315,10 +299,7 @@ def build_sidebar() -> Cfg:
         ensemble,
         conformal_on,
         custo,
-        ta,
-        decisao,
-        conjunto,
-        lab,
+        painel,
         live,
         every,
     )
@@ -1207,11 +1188,8 @@ def render_conjunto(cfg: Cfg):
     st.dataframe(pd.DataFrame(linhas), hide_index=True, width="stretch")
 
 
-def render_panel(cfg: Cfg):
-    """Corpo do fragment: carrega dados, prevê e desenha gráfico + métricas."""
-    if cfg.decisao:
-        render_decisao(cfg)
-        st.divider()
+def render_previsao(cfg: Cfg):
+    """Painel de previsão: gráfico + banda + variantes + métricas/veredito."""
     close, fc, back = carrega_close(cfg)
     if cfg.conformal:
         fc = aplica_conformal(fc, conformal(cfg.asset, cfg.delta, cfg.context, cfg.horizon))
@@ -1221,19 +1199,21 @@ def render_panel(cfg: Cfg):
     s = compute_stats(fc, base, cfg.custo)
     draw_chart(cfg, close, fc, back, futuro, s)
     draw_metrics(cfg, close, fc, back, futuro, s)
-    if cfg.ta:
-        st.divider()
-        render_ta(cfg)
-    if cfg.conjunto:
-        st.divider()
-        render_conjunto(cfg)
-    if cfg.lab:
-        st.divider()
-        render_lab(cfg)
+
+
+def render_panel(cfg: Cfg):
+    """Corpo do fragment: renderiza só o painel escolhido (cálculo sob demanda)."""
+    {
+        "📈 Previsão": render_previsao,
+        "📊 Técnica": render_ta,
+        "🎯 Decisão": render_decisao,
+        "🔗 Conjunto": render_conjunto,
+        "🧪 Backtest": render_lab,
+    }[cfg.painel](cfg)
 
 
 def main():
-    st.set_page_config(page_title="Bitcoin · Chronos", page_icon="₿", layout="wide")
+    st.set_page_config(page_title="Cripto · previsão & decisão", page_icon="📈", layout="wide")
     st.markdown(
         "<style>.stDeployButton, .stAppDeployButton{display:none}</style>",
         unsafe_allow_html=True,
