@@ -225,10 +225,10 @@ python -m v2 tune --csv data/btc_5m_raw.csv --strides 1 3 12 48 \
 
 ## 9. Ambiente e armadilhas
 
-- **`.venv311`** (Python 3.11) — único ambiente. O `.venv` (3.14) foi apagado
+- **`.venv`** (Python 3.11) — único ambiente. O `.venv` (3.14) foi apagado
   porque os foundation models novos não têm wheels p/ 3.14. Criado com
-  `uv venv --python 3.11 .venv311`; instala com
-  `VIRTUAL_ENV=.venv311 uv pip install -r requirements.txt` (o venv não tem
+  `uv venv --python 3.11 .venv`; instala com
+  `VIRTUAL_ENV=.venv uv pip install -r requirements.txt` (o venv não tem
   `pip`; use `uv pip`).
 - **Compat dos foundation models** (ver `v2/foundation.py`):
   - `setuptools<81` — lightning/gluonts ainda usam `pkg_resources`.
@@ -250,14 +250,14 @@ python -m v2 tune --csv data/btc_5m_raw.csv --strides 1 3 12 48 \
 ## 10. Como rodar (resumo)
 
 ```bash
-source .venv311/bin/activate           # ou use .venv311/bin/python direto
-VIRTUAL_ENV=.venv311 uv pip install -r requirements.txt
+source .venv/bin/activate           # ou use .venv/bin/python direto
+VIRTUAL_ENV=.venv uv pip install -r requirements.txt
 
-.venv311/bin/python -m v2 run          # app na porta 8500
-.venv311/bin/python -m v2 bt --csv data/btc_5m_raw.csv --windows 3000
-.venv311/bin/python -m v2 tune --csv data/btc_5m_raw.csv --context 2048 --lr 1e-4
-.venv311/bin/python -m v2 base --csv data/btc_5m_raw.csv --windows 300
-.venv311/bin/python -m v2 undo --list
+.venv/bin/python -m v2 run          # app na porta 8500
+.venv/bin/python -m v2 bt --csv data/btc_5m_raw.csv --windows 3000
+.venv/bin/python -m v2 tune --csv data/btc_5m_raw.csv --context 2048 --lr 1e-4
+.venv/bin/python -m v2 base --csv data/btc_5m_raw.csv --windows 300
+.venv/bin/python -m v2 undo --list
 ```
 
 ---

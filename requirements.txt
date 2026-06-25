@@ -1,5 +1,5 @@
-# Python 3.11 (use o .venv311). Crie com: uv venv --python 3.11 .venv311
-# e instale com: VIRTUAL_ENV=.venv311 uv pip install -r requirements.txt
+# Python 3.11 (use o .venv). Crie com: uv venv --python 3.11 .venv
+# e instale com: VIRTUAL_ENV=.venv uv pip install -r requirements.txt
 chronos-forecasting
 torch>=2.0
 pandas>=2.0
@@ -9,6 +9,7 @@ requests
 streamlit>=1.30
 plotly
 mlflow
+watchdog        # melhor file-watching do Streamlit (evita o aviso na 1ª execução)
 
 # outros foundation models zero-shot (rodam em CPU; baixam checkpoint na 1ª vez)
 timesfm

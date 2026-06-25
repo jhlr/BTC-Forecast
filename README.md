@@ -14,9 +14,9 @@ fine-tuning opcional do Chronos e versionamento de modelos via MLflow.
 Python **3.11** (os foundation models não têm wheels p/ 3.14). Use o `uv`:
 
 ```bash
-uv venv --python 3.11 .venv311
-source .venv311/bin/activate
-VIRTUAL_ENV=.venv311 uv pip install -r requirements.txt
+uv venv --python 3.11 .venv
+source .venv/bin/activate
+VIRTUAL_ENV=.venv uv pip install -r requirements.txt
 ```
 
 Chronos roda em **MPS** (Apple Silicon) automaticamente; os demais foundation
