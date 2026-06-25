@@ -1029,15 +1029,31 @@ def render_decisao(cfg: Cfg):
     c4.metric("Banda (incerteza)", f"{d.banda:.2%}", help="meia-largura conformal relativa")
 
     st.markdown("**Portas do funil** (todas precisam passar):")
-    for p in d.portas:
-        icone = "PASSOU" if p.passou else "BARROU"
-        st.markdown(f"{icone} **{p.nome}** — {p.detalhe}")
+    portas = pd.DataFrame(
+        [
+            {"Porta": p.nome, "Status": "passou" if p.passou else "barrou", "Detalhe": p.detalhe}
+            for p in d.portas
+        ]
+    )
+    st.dataframe(portas, hide_index=True, width="stretch")
 
     if d.acao != "FICAR FORA":
-        a1, a2, a3 = st.columns(3)
-        a1.metric("Entrada", f"${d.preco:,.0f}")
-        a2.metric("Alvo", f"${d.alvo:,.0f}", f"{d.alvo / d.preco - 1:+.2%}")
-        a3.metric("Stop", f"${d.stop:,.0f}", f"{d.stop / d.preco - 1:+.2%}")
+        plano = pd.DataFrame(
+            [
+                {"": "Entrada", "preço": f"${d.preco:,.0f}", "vs agora": "—"},
+                {
+                    "": "Alvo",
+                    "preço": f"${d.alvo:,.0f}",
+                    "vs agora": f"{d.alvo / d.preco - 1:+.2%}",
+                },
+                {
+                    "": "Stop",
+                    "preço": f"${d.stop:,.0f}",
+                    "vs agora": f"{d.stop / d.preco - 1:+.2%}",
+                },
+            ]
+        )
+        st.dataframe(plano, hide_index=True, width="stretch")
 
     disp = pd.DataFrame(
         {"modelo": list(d.forecasts), "preço previsto": [round(v) for v in d.forecasts.values()]}
@@ -1134,10 +1150,14 @@ def render_conjunto(cfg: Cfg):
     )
     st.plotly_chart(fig, width="stretch", key="conj_perf")
 
-    sufixo = " vs BTC" if em_btc else ""
-    cols = st.columns(len(reb.columns))
-    for col, a in zip(cols, reb.columns):
-        col.metric(f"{a}{sufixo}", f"{reb[a].iloc[-1] - 100:+.0f}%")
+    col_ret = "retorno vs BTC" if em_btc else "retorno no período"
+    desemp = pd.DataFrame(
+        {
+            "ativo": list(reb.columns),
+            col_ret: [f"{reb[a].iloc[-1] - 100:+.0f}%" for a in reb.columns],
+        }
+    )
+    st.dataframe(desemp, hide_index=True, width="stretch")
 
     # correlação (heatmap) + correlação móvel vs a referência
     g1, g2 = st.columns(2)
