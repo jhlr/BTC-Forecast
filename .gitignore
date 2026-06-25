@@ -7,9 +7,14 @@ __pycache__/
 # Dados (regeneráveis via `python -m src make`)
 data/*.csv
 
-# Pesos de modelo (grandes; base via HuggingFace, ajustados via `tune`)
+# Pesos de modelo (grandes; baixados do HuggingFace ou ajustados via `tune`)
 models/**/*.safetensors
 models/**/*.bin
+models/**/*.ckpt
+models/**/*.pt
+models/**/*.pth
+models/**/*.h5
+models/**/*.msgpack
 
 # MLflow (tracking local)
 mlflow.db

@@ -46,6 +46,15 @@ FOUND_REPOS = {
     "ttm": "ibm-granite/granite-timeseries-ttm-r2",
 }
 
+MODELS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+
+
+def _src(nome: str) -> str:
+    """Caminho local `models/<nome>` se existir; senão o repo do HuggingFace.
+    Permite rodar offline a partir da cópia local dos modelos baixados."""
+    local = os.path.join(MODELS_DIR, nome)
+    return local if os.path.isdir(local) else FOUND_REPOS[nome]
+
 
 def _fit_context(vals: np.ndarray, n: int) -> np.ndarray:
     """Últimos `n` pontos (preenche à esquerda com o 1º se faltar histórico)."""
@@ -79,7 +88,7 @@ class _TimesFM:
         # INFO); previsões <= h_max seguem válidas.
         comp_h = -(-max_horizon // self.PATCH) * self.PATCH
         with _logging_at("WARNING"):  # evita o INFO de download/load no console
-            self.m = timesfm.TimesFM_2p5_200M_torch.from_pretrained(FOUND_REPOS["timesfm"])
+            self.m = timesfm.TimesFM_2p5_200M_torch.from_pretrained(_src("timesfm"))
             self.m.compile(
                 timesfm.ForecastConfig(
                     max_context=max_context,
@@ -108,7 +117,7 @@ class _Moirai:
 
         self.c = min(context_length, CTX_CAP)
         self.h = prediction_length
-        module = MoiraiModule.from_pretrained(FOUND_REPOS["moirai"])
+        module = MoiraiModule.from_pretrained(_src("moirai"))
         self.m = MoiraiForecast(
             module=module,
             prediction_length=prediction_length,
@@ -248,7 +257,12 @@ class _LagLlama:
         self.c = min(context_length, CTX_CAP)
         self.h = prediction_length
         self.freq = freq
-        ckpt = hf_hub_download(FOUND_REPOS["lag-llama"], "lag-llama.ckpt")
+        local_ckpt = os.path.join(MODELS_DIR, "lag-llama", "lag-llama.ckpt")
+        ckpt = (
+            local_ckpt
+            if os.path.exists(local_ckpt)
+            else hf_hub_download(FOUND_REPOS["lag-llama"], "lag-llama.ckpt")
+        )
         with _full_load():
             ea = torch.load(ckpt, map_location=DEVICE)["hyper_parameters"]["model_kwargs"]
             est = LagLlamaEstimator(
@@ -290,7 +304,7 @@ class _TTM:
     def __init__(self):
         from tsfm_public.models.tinytimemixer import TinyTimeMixerForPrediction
 
-        self.m = TinyTimeMixerForPrediction.from_pretrained(FOUND_REPOS["ttm"]).to(DEVICE)
+        self.m = TinyTimeMixerForPrediction.from_pretrained(_src("ttm")).to(DEVICE)
         self.c = self.m.config.context_length  # 512
         self.h = self.m.config.prediction_length  # 96
 

@@ -43,9 +43,14 @@ DEVICE = pick_device()
 
 
 def load_pipeline(model: str | None = None) -> BaseChronosPipeline:
-    """Carrega o Chronos. Usa o ajustado (FINETUNED) se existir; senão o base."""
+    """Carrega o Chronos. Usa o ajustado (FINETUNED) se existir; senão o base.
+    Repos `amazon/chronos-*` resolvem p/ a cópia local `models/<nome>` se houver."""
     if model is None:
         model = FINETUNED if os.path.isdir(FINETUNED) else MODELO
+    if model.startswith("amazon/"):
+        local = os.path.join("models", model.split("/", 1)[1])
+        if os.path.isdir(local):
+            model = local
     print(f"Modelo: {model} (device={DEVICE})")
     return BaseChronosPipeline.from_pretrained(model, device_map=DEVICE, dtype=torch.float32)
 
