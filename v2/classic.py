@@ -110,6 +110,72 @@ def tech_position(df: pd.DataFrame) -> pd.Series:
     return pd.Series(np.sign(score.to_numpy()), index=df.index)
 
 
+def tech_score(df: pd.DataFrame, fast: int = 9, slow: int = 21) -> float:
+    """Placar direcional da análise técnica na última vela, em [-1, 1].
+
+    Combina os indicadores de fechamento (RSI, MACD, cruzamento de EMAs,
+    Bollinger) com o viés do padrão de candle (precisa de OHLC). +1 = alta plena,
+    −1 = baixa plena, 0 = neutro/lateral.
+    """
+    close = df["close"]
+    r = patterns.rsi(close).iloc[-1]
+    hist = patterns.macd(close)["hist"].iloc[-1]
+    ef, es = patterns.ema(close, fast).iloc[-1], patterns.ema(close, slow).iloc[-1]
+    bb = patterns.bollinger(close)
+    preco = float(close.iloc[-1])
+    votos = [
+        float(r < 30) - float(r > 70),  # RSI sobrevendido/sobrecomprado
+        float(np.sign(hist)),  # MACD: histograma
+        float(np.sign(ef - es)),  # cruzamento de EMAs
+        float(preco < bb["baixa"].iloc[-1]) - float(preco > bb["alta"].iloc[-1]),  # Bollinger
+        float(candle_bias(df).iloc[-1]),  # viés do padrão de candle (OHLC)
+    ]
+    return float(np.clip(np.nansum(votos) / len(votos), -1.0, 1.0))
+
+
+def tech_forecast(
+    df: pd.DataFrame,
+    context: int = 256,
+    horizon: int = 12,
+    back: int = 0,
+    passo=None,
+    fast: int = 9,
+    slow: int = 21,
+) -> pd.DataFrame:
+    """O analisador day-trade (AT) como modelo: projeta um caminho de preço.
+
+    Mesma saída de `models.forecast` (low/mid/high + `real`), p/ entrar no overlay
+    e no ensemble. Lê o placar técnico (`tech_score`, com candles via OHLC) na
+    janela que termina `back` velas antes do fim, deriva o log-preço na direção do
+    placar e dimensiona a banda 10–90% pela volatilidade ATR (passeio aleatório).
+    """
+    split = len(df) - back
+    win = df.iloc[max(0, split - context) : split]
+    preco = float(win["close"].iloc[-1])
+    score = tech_score(win, fast, slow)
+
+    sigma = float(patterns.atr(win).iloc[-1]) / preco  # vol relativa por vela
+    steps = np.arange(1, horizon + 1)
+    z90 = stats.norm.ppf(0.9)  # banda 10–90% sob normal
+    # deriva CONCAVA (∝ √t, igual à banda): o sinal técnico decai com o horizonte,
+    # então a mediana curva e achata dentro do cone — não vira uma rampa linear que
+    # extrapola o sinal indefinidamente. Fica sempre dentro da banda (|score|<z90).
+    drift = score * sigma * np.sqrt(steps)
+    half = sigma * np.sqrt(steps) * z90  # incerteza ~ passeio aleatório
+    mid = preco * np.exp(drift)
+
+    if passo is None:
+        passo = df.index[-1] - df.index[-2]
+    ult = df.index[split - 1]
+    idx = pd.DatetimeIndex([ult + passo * (i + 1) for i in range(horizon)], name="timestamp")
+    out = pd.DataFrame(
+        {"low": preco * np.exp(drift - half), "mid": mid, "high": preco * np.exp(drift + half)},
+        index=idx,
+    )
+    out["real"] = df["close"].reindex(idx).to_numpy()
+    return out
+
+
 def _bars_por_ano(idx: pd.DatetimeIndex) -> float:
     """Quantas velas cabem num ano (p/ anualizar o Sharpe)."""
     passo = idx[-1] - idx[-2]

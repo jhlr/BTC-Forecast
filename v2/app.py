@@ -1,5 +1,6 @@
 """
-App Streamlit + Plotly: visualização do BTC e previsão com Chronos.
+App Streamlit + Plotly: visualização do BTC e previsão multi-modelo
+(Chronos/Bolt como base, foundation models, ARIMA e análise técnica).
 
 Rode com `python -m v2 run` (a CLI lança via `streamlit run`, porta 8500).
 Organizado em funções pequenas; o `main` só orquestra.
@@ -9,8 +10,7 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import dataclass, replace
-from datetime import datetime
+from dataclasses import dataclass
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -38,7 +38,7 @@ PALETA = ["#ab47bc", "#26c6da", "#ec407a", "#66bb6a", "#ffa726"]
 # Recursos cacheados (modelo + dados + previsão). Mudar widget barato não
 # recalcula o Chronos; repetir combinação é instantâneo. Ao vivo NÃO usa cache.
 # --------------------------------------------------------------------------- #
-@st.cache_resource(show_spinner="Carregando modelo Chronos...")
+@st.cache_resource(show_spinner="Carregando modelo principal...")
 def get_pipeline(asset: str = "BTC"):
     # o finetune é específico do BTC; outros ativos usam o base zero-shot
     return models.load_pipeline() if asset == "BTC" else models.load_pipeline(models.MODELO)
@@ -54,8 +54,11 @@ def get_foundation(nome: str, context: int, horizon: int, freq: str):
     return foundation.load(nome, context, horizon, freq)
 
 
-# outros modelos sobreponíveis: variantes Chronos + foundation models
-OUTROS_MODELOS = [m for m in models.MODELOS_ZS if m != "bolt-small"] + list(foundation.FOUND_REPOS)
+# outros modelos sobreponíveis: foundation models + clássicos. Só UM Bolt no app
+# (o base/ativo, bolt-small) — as outras variantes Bolt não entram como overlay.
+OUTROS_MODELOS = list(foundation.FOUND_REPOS) + foundation.CLASSICOS
+
+FEE_PADRAO = 0.001  # taxa por operação usada nos backtests (UI de custo foi removida)
 
 
 def pipeline_de(nome: str, context: int, horizon: int, delta: str):
@@ -91,6 +94,17 @@ def serie_proc(asset: str, delta: str, metodo: str, win: int):
 
 
 @st.cache_data(show_spinner=False)
+def ohlcv_proc(asset: str, delta: str, metodo: str, win: int):
+    """OHLCV com a mesma suavização da série de fechamento, aplicada por coluna
+    (open/high/low/close). Volume fica cru. Usado pelos modelos que leem OHLC."""
+    df = ohlcv(asset, delta).copy()
+    for col in ("open", "high", "low", "close"):
+        if col in df:
+            df[col] = denoise.denoise(df[col], metodo, win)
+    return df
+
+
+@st.cache_data(show_spinner=False)
 def ohlcv(asset: str, delta: str):
     if "/" in asset:  # OHLCV da razão alt/base
         alt, base = asset.split("/")
@@ -122,11 +136,12 @@ def prever(asset, modo, delta, context, horizon, log, metodo, win):
 
 
 @st.cache_data(show_spinner="Calibrando banda (conformal adaptativo)...")
-def conformal(asset, delta, context, horizon):
+def conformal(asset, delta, context, horizon, metodo, win):
     """Meia-largura por Adaptive Conformal Inference (ajusta a cobertura online;
-    corrige a sub-cobertura perigosa melhor que o split conformal estático)."""
+    corrige a sub-cobertura perigosa melhor que o split conformal estático).
+    Calibra sobre a série suavizada (tratada como o real)."""
     return models.conformal_half_aci(
-        get_pipeline(asset), serie(asset, delta), context=context, horizon=horizon
+        get_pipeline(asset), serie_proc(asset, delta, metodo, win), context=context, horizon=horizon
     )
 
 
@@ -139,16 +154,40 @@ def aplica_conformal(fc, half):
 
 
 @st.cache_data(show_spinner="Prevendo variante...")
-def prever_variante(asset, nome, modo, delta, context, horizon, back):
+def prever_variante(asset, nome, modo, delta, context, horizon, back, metodo, win):
     passo = data.step_from_interval(delta)
     return models.forecast(
         pipeline_de(nome, context, horizon, delta),
-        serie(asset, delta),
+        serie_proc(asset, delta, metodo, win),  # mesma série suavizada dos modelos
         context=context,
         horizon=horizon,
         back=back,
         passo=passo,
     )["mid"]
+
+
+@st.cache_data(show_spinner="Prevendo (análise técnica)...")
+def prever_tecnico(asset, delta, context, horizon, back, metodo, win):
+    """Previsão do analisador day-trade (AT) sobre OHLC suavizado — candles + ATR."""
+    return classic.tech_forecast(
+        ohlcv_proc(asset, delta, metodo, win),
+        context=context,
+        horizon=horizon,
+        back=back,
+        passo=data.step_from_interval(delta),
+    )["mid"]
+
+
+@st.cache_data(show_spinner="Prevendo volatilidade (ARIMA)...")
+def prever_arima_vol(asset, delta, context, horizon, back, metodo, win):
+    """ARIMA reposto p/ prever VOLATILIDADE → cone de preço (low/mid/high + vol)."""
+    return foundation.arima_vol_forecast(
+        serie_proc(asset, delta, metodo, win),
+        context=foundation.ARIMA_CTX,
+        horizon=horizon,
+        back=back,
+        passo=data.step_from_interval(delta),
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -168,10 +207,7 @@ class Cfg:
     zs_extra: list
     ensemble: bool
     conformal: bool
-    custo: float
     painel: str
-    live: bool
-    every: int
 
 
 @dataclass
@@ -216,26 +252,10 @@ def build_sidebar() -> Cfg:
                 help="base 5m reamostrada; maior = janela cobre mais tempo",
             )
 
-            with st.expander("Janela", expanded=True):
-                janela_max = st.toggle(
-                    "Usar o máximo",
-                    value=True,
-                    help=f"trava contexto {CTX_MAX} → horizonte {HOR_MAX} (limite do modelo)",
-                )
-                context = st.slider(
-                    "Contexto (velas de histórico)",
-                    64,
-                    CTX_MAX,
-                    CTX_MAX,
-                    32,
-                    help="janela que o modelo olha",
-                    disabled=janela_max,
-                )
-                horizon = st.slider(
-                    "Horizonte (velas à frente)", 1, HOR_MAX, HOR_MAX, 1, disabled=janela_max
-                )
-                if janela_max:
-                    context, horizon = CTX_MAX, HOR_MAX
+            # janela sempre no máximo dos modelos (contexto/horizonte não são mais
+            # ajustáveis); cada modelo usa internamente o que sua arquitetura aceita.
+            context, horizon = CTX_MAX, HOR_MAX
+            with st.expander("Exibição"):
                 n_hist = st.slider("Velas exibidas no gráfico", 100, 2000, 500, 50)
 
             with st.expander("Sinal & representação"):
@@ -252,11 +272,12 @@ def build_sidebar() -> Cfg:
 
             with st.expander("Modelos & banda"):
                 zs_extra = st.multiselect(
-                    "Sobrepor outros modelos (Chronos + foundation)",
+                    "Sobrepor outros modelos",
                     OUTROS_MODELOS,
                     max_selections=3,
-                    help="máx. 3 — Chronos (rápido) e foundation models "
-                    "(timesfm/moirai/lag-llama/ttm; baixam na 1ª vez, rodam em CPU)",
+                    help="máx. 3 — foundation models (timesfm/moirai/lag-llama/ttm; "
+                    "baixam na 1ª vez, rodam em CPU), análise técnica (linha de direção) "
+                    "e ARIMA (cone de volatilidade prevista, não direção)",
                 )
                 ensemble = st.toggle(
                     "Combinar modelos (ensemble)",
@@ -266,23 +287,6 @@ def build_sidebar() -> Cfg:
                     "Banda calibrada (conformal)",
                     help="ajusta a faixa pelo erro recente do modelo (cobertura ~80% real)",
                 )
-
-            with st.expander("Análise & custo", expanded=True):
-                custo = (
-                    st.slider(
-                        "Taxa de conversão por operação (%)",
-                        0.0,
-                        2.0,
-                        1.0,
-                        0.1,
-                        help="custo (fee) aplicado ao operar a previsão",
-                    )
-                    / 100
-                )
-
-            with st.expander("Tempo real"):
-                live = st.toggle("Ligar tempo real (Binance)")
-                every = st.slider("Atualizar a cada (s)", 5, 60, 15, 5)
 
             st.form_submit_button("Aplicar", width="stretch")
     return Cfg(
@@ -298,23 +302,19 @@ def build_sidebar() -> Cfg:
         zs_extra,
         ensemble,
         conformal_on,
-        custo,
         painel,
-        live,
-        every,
     )
 
 
-def compute_stats(fc, base: float, custo: float) -> Stats:
+def compute_stats(fc, base: float) -> Stats:
     """Direção, magnitude e grau de certeza a partir da banda 10–90%."""
     lo, mid, hi = (fc[c].iloc[-1] for c in ("low", "mid", "high"))
-    up_be, dn_be = base * (1 + custo), base * (1 - custo)
     mov = mid / base - 1
-    if lo > up_be or hi < dn_be:  # banda inteira além da taxa
+    if lo > base or hi < base:  # banda inteira de um lado do preço atual
         certeza, cor = "ALTA", "rgba(76,175,80,0.20)"
-    elif mid > up_be or mid < dn_be:  # mediana cobre, banda cruza a zona
+    elif mid > base or mid < base:  # mediana aponta direção, banda cruza o preço
         certeza, cor = "MÉDIA", "rgba(255,193,7,0.20)"
-    else:  # mediana dentro da zona morta
+    else:  # mediana sobre o preço atual (sem direção)
         certeza, cor = "BAIXA", "rgba(158,158,158,0.18)"
     direcao = "↑ ALTA" if mov >= 0 else "↓ BAIXA"
     return Stats(base, lo, mid, hi, (hi - lo) / mid, mov, direcao, certeza, cor)
@@ -324,44 +324,24 @@ def compute_stats(fc, base: float, custo: float) -> Stats:
 # Renderização
 # --------------------------------------------------------------------------- #
 def carrega_close(cfg: Cfg):
-    """Devolve (close, fc, back). Ao vivo busca dado fresco; CSV usa cache."""
+    """Devolve (close, fc, back) a partir do CSV (cacheado)."""
     passo = data.step_from_interval(cfg.delta)
-    if cfg.live and "/" in cfg.asset:  # pares não têm ticker único na Binance
-        cfg = replace(cfg, live=False)
-        st.caption("ℹTempo real indisponível para pares relativos; usando o CSV.")
-    if cfg.live:
-        need = max(cfg.n_hist + cfg.horizon, cfg.context + cfg.horizon) + 5
-        try:
-            close = data.fetch_recent(cfg.delta, limit=need, symbol=data.ASSETS[cfg.asset])
-            salvos = data.append_live(close, f"data/{cfg.asset.lower()}_{cfg.delta}_live.csv")
-            st.caption(
-                f"AO VIVO {cfg.asset} ({cfg.delta}) · {len(close):,} candles · "
-                f"atualizado {datetime.now():%H:%M:%S} · +{salvos} salvos"
-            )
-        except Exception as e:
-            close = serie(cfg.asset, cfg.delta)
-            st.warning(f"Falha ao buscar ao vivo ({e}); usando o CSV.")
-        close = denoise.denoise(close, cfg.suave, cfg.suave_win)
-        fc, back = faz_forecast(
-            cfg.asset, close, cfg.modo, cfg.context, cfg.horizon, passo, log=cfg.log
-        )
-    else:
-        close = serie_proc(cfg.asset, cfg.delta, cfg.suave, cfg.suave_win)
-        st.caption(
-            f"{cfg.asset} · {len(close):,} velas · Δ {cfg.delta} · contexto cobre "
-            f"{cfg.context * passo} · {close.index[0]:%d/%m %H:%M} → "
-            f"{close.index[-1]:%d/%m %H:%M}"
-        )
-        fc, back = prever(
-            cfg.asset,
-            cfg.modo,
-            cfg.delta,
-            cfg.context,
-            cfg.horizon,
-            cfg.log,
-            cfg.suave,
-            cfg.suave_win,
-        )
+    close = serie_proc(cfg.asset, cfg.delta, cfg.suave, cfg.suave_win)
+    st.caption(
+        f"{cfg.asset} · {len(close):,} velas · Δ {cfg.delta} · contexto cobre "
+        f"{cfg.context * passo} · {close.index[0]:%d/%m %H:%M} → "
+        f"{close.index[-1]:%d/%m %H:%M}"
+    )
+    fc, back = prever(
+        cfg.asset,
+        cfg.modo,
+        cfg.delta,
+        cfg.context,
+        cfg.horizon,
+        cfg.log,
+        cfg.suave,
+        cfg.suave_win,
+    )
     return close, fc, back
 
 
@@ -369,20 +349,20 @@ def draw_chart(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
     """Real + banda (cor da certeza) + previsão + variantes + break-even."""
     hist = close.iloc[-cfg.n_hist :] if futuro else close.iloc[-(cfg.n_hist + cfg.horizon) :]
     fig = go.Figure()
-    if cfg.suave != "nenhuma" and not cfg.live:  # série crua ao fundo p/ comparar
+    if cfg.suave != "nenhuma":  # série original (crua) ao fundo, só p/ visualização
         cru = serie(cfg.asset, cfg.delta).reindex(hist.index)
         fig.add_trace(
             go.Scatter(
                 x=cru.index,
                 y=cru.values,
-                name="Real (cru)",
+                name="Original (cru)",
                 line=dict(color="rgba(247,147,26,0.30)", width=1),
             )
         )
-    nome_real = f"Real ({cfg.suave})" if cfg.suave != "nenhuma" else "Real"
+    # a série suavizada é tratada como "o real" (previsão/holdout/banda comparam com ela)
     fig.add_trace(
         go.Scatter(
-            x=hist.index, y=hist.values, name=nome_real, line=dict(color="#f7931a", width=1.5)
+            x=hist.index, y=hist.values, name="Real", line=dict(color="#f7931a", width=1.5)
         )
     )
 
@@ -439,25 +419,39 @@ def draw_chart(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
 
     mids = [fc["mid"]]  # base + variantes, p/ o ensemble (mediana)
     for i, nome in enumerate(cfg.zs_extra):  # outros modelos (uma linha cada)
-        if cfg.live:
-            mid = models.forecast(
-                pipeline_de(nome, cfg.context, cfg.horizon, cfg.delta),
-                close,
-                context=cfg.context,
-                horizon=cfg.horizon,
-                back=back,
-                passo=data.step_from_interval(cfg.delta),
-            )["mid"]
+        if nome == "arima":  # ARIMA prevê VOLATILIDADE → cone, não linha de direção
+            cone = prever_arima_vol(
+                cfg.asset, cfg.delta, cfg.context, cfg.horizon, back, cfg.suave, cfg.suave_win
+            )
+            cx = [ax] + list(cone.index)
+            chi, clo = [ay] + list(cone["high"]), [ay] + list(cone["low"])
+            fig.add_trace(
+                go.Scatter(
+                    x=cx + cx[::-1],
+                    y=chi + clo[::-1],
+                    fill="toself",
+                    fillcolor="rgba(186,104,200,0.12)",
+                    line=dict(width=0),
+                    name="ARIMA · cone de volatilidade (10–90%)",
+                    hoverinfo="skip",
+                )
+            )
+            continue  # vol não dá direção: não entra no ensemble nem vira linha
+        if nome == "tecnico":  # análise técnica usa OHLC (candles/ATR), não só close
+            mid = prever_tecnico(
+                cfg.asset, cfg.delta, cfg.context, cfg.horizon, back, cfg.suave, cfg.suave_win
+            )
         else:
             mid = prever_variante(
-                cfg.asset, nome, cfg.modo, cfg.delta, cfg.context, cfg.horizon, back
+                cfg.asset, nome, cfg.modo, cfg.delta, cfg.context, cfg.horizon, back,
+                cfg.suave, cfg.suave_win,
             )
         mids.append(mid)
         fig.add_trace(
             go.Scatter(
                 x=[ax] + list(mid.index),
                 y=[ay] + list(mid.values),
-                name=nome if nome in foundation.FOUND_REPOS else f"Chronos {nome}",
+                name=nome,
                 line=dict(color=PALETA[i % len(PALETA)], width=2, dash="dot"),
             )
         )
@@ -473,17 +467,6 @@ def draw_chart(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
             )
         )
 
-    if cfg.custo > 0:  # zona morta do break-even
-        fig.add_hrect(
-            y0=s.base * (1 - cfg.custo),
-            y1=s.base * (1 + cfg.custo),
-            fillcolor="rgba(244,67,54,0.10)",
-            line_width=0,
-            layer="below",
-            annotation_text=f"não cobre a taxa (±{cfg.custo:.1%})",
-            annotation_position="top left",
-            annotation_font=dict(size=11, color="#c62828"),
-        )
     fig.update_layout(
         height=480,
         margin=dict(t=30, b=10),
@@ -522,17 +505,16 @@ def draw_metrics(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
         )
         c3.metric("MAPE na janela", f"{mape:.2%}")
 
-    liquido = abs(s.mov) - cfg.custo
-    liq_pior = ((s.lo / s.base - 1) if s.mov >= 0 else -(s.hi / s.base - 1)) - cfg.custo
+    pior = (s.lo / s.base - 1) if s.mov >= 0 else (s.hi / s.base - 1)
     veredito = f"{s.direcao} · {s.mov:+.2%} · certeza {s.certeza}"
     if s.certeza == "ALTA":
-        st.success(f"{veredito} — banda 10–90% inteira além da taxa de {cfg.custo:.1%}")
+        st.success(f"{veredito} — banda 10–90% inteira de um lado do preço atual")
     elif s.certeza == "MÉDIA":
-        st.warning(f"{veredito} — a mediana cobre a taxa, mas a banda cruza a zona morta")
+        st.warning(f"{veredito} — a mediana aponta direção, mas a banda cruza o preço atual")
     else:
-        st.info(f"{veredito} — o movimento previsto não cobre a taxa de {cfg.custo:.1%}")
+        st.info(f"{veredito} — banda muito larga; sem direção definida")
 
-    d1, d2, d3, d4 = st.columns(4)
+    d1, d2, d3 = st.columns(3)
     d1.metric(
         "Movimento previsto",
         f"{s.mov:+.2%}",
@@ -544,16 +526,10 @@ def draw_metrics(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
         help="largura relativa da banda; menor = mais certo",
     )
     d3.metric(
-        "Retorno líquido (mediana)",
-        f"{liquido:+.2%}",
-        "cobre a taxa" if liquido > 0 else "não cobre",
-        delta_color="normal" if liquido > 0 else "inverse",
-    )
-    d4.metric(
-        "Retorno líquido (pior caso)",
-        f"{liq_pior:+.2%}",
+        "Movimento no pior caso",
+        f"{pior:+.2%}",
         delta_color="off",
-        help="extremo da banda no lado da aposta (10% se alta, 90% se baixa) − taxa",
+        help="extremo da banda no lado da aposta (10% se alta, 90% se baixa)",
     )
 
 
@@ -759,7 +735,7 @@ def render_estrategias(cfg: Cfg):
     """E — backtest das estratégias (PnL/Sharpe após taxa) usando os padrões."""
     st.markdown("**Estratégia técnica vs. baselines** (PnL/Sharpe após taxa)")
     n = min(len(ohlcv(cfg.asset, cfg.delta)), 20000)
-    ests = estrategias(cfg.asset, cfg.delta, n, cfg.custo or 0.001)
+    ests = estrategias(cfg.asset, cfg.delta, n, FEE_PADRAO)
     tabela = pd.DataFrame(
         [
             {
@@ -777,7 +753,7 @@ def render_estrategias(cfg: Cfg):
     st.dataframe(tabela, hide_index=True, width="stretch")
     draw_equity(ests)
     st.caption(
-        f"Janela: últimas {n:,} velas Δ{cfg.delta} · taxa {cfg.custo or 0.001:.2%}/operação. "
+        f"Janela: últimas {n:,} velas Δ{cfg.delta} · taxa {FEE_PADRAO:.2%}/operação. "
         "**Bruto** mede o edge do sinal; **líquido** desconta a taxa em cada giro — "
         "no curto prazo o giro alto costuma comer o edge."
     )
@@ -834,7 +810,7 @@ def decisao_cached(asset, delta, horizon, context, fee, suave, suave_win):
     fcs = {"chronos": get_pipeline(asset)}
     for nome in foundation.FOUND_REPOS:
         fcs[nome] = get_foundation(nome, context, horizon, freq)
-    half = conformal(asset, delta, context, horizon)
+    half = conformal(asset, delta, context, horizon, suave, suave_win)
     return pipeline.decide(
         close,
         ohlcv(asset, delta),
@@ -917,7 +893,7 @@ def render_lab(cfg: Cfg):
         d, e, f = st.columns(3)
         n_windows = d.slider("Janelas/período", 600, 6000, 2400, 200)
         n_periods = e.slider("Períodos históricos", 1, 4, 3)
-        f.metric("Taxa/operação", f"{(cfg.custo or 0.001):.2%}")
+        f.metric("Taxa/operação", f"{FEE_PADRAO:.2%}")
         rodar = st.form_submit_button("▶Rodar backtest", width="stretch")
     if rodar:
         st.session_state["lab"] = (delta, horizon, min_hold, n_windows, n_periods)
@@ -925,7 +901,7 @@ def render_lab(cfg: Cfg):
     if not p:
         st.info("Ajuste os parâmetros e clique em **Rodar backtest**.")
         return
-    res = lab_backtest(cfg.asset, *p, cfg.custo)
+    res = lab_backtest(cfg.asset, *p, FEE_PADRAO)
     if not res:
         st.warning("Dados insuficientes p/ esses parâmetros.")
         return
@@ -999,7 +975,7 @@ def render_decisao(cfg: Cfg):
     """Decisão: veredito único + as 4 portas + dispersão dos modelos."""
     st.subheader("Decisão (funil: todos os modelos + otimizações)")
     d = decisao_cached(
-        cfg.asset, cfg.delta, cfg.horizon, cfg.context, cfg.custo, cfg.suave, cfg.suave_win
+        cfg.asset, cfg.delta, cfg.horizon, cfg.context, FEE_PADRAO, cfg.suave, cfg.suave_win
     )
     cores = {"COMPRAR": "#26a69a", "VENDER": "#ef5350", "FICAR FORA": "#9e9e9e"}
     if "/" in cfg.asset:  # par relativo: traduz a ação p/ rotação
@@ -1064,7 +1040,7 @@ def render_decisao(cfg: Cfg):
 
     with st.expander("Validação walk-forward (o funil bate comprar-e-segurar líquido?)"):
         r = validacao_cached(
-            cfg.asset, cfg.delta, cfg.context, cfg.horizon, cfg.custo, cfg.suave, cfg.suave_win
+            cfg.asset, cfg.delta, cfg.context, cfg.horizon, FEE_PADRAO, cfg.suave, cfg.suave_win
         )
         tab = pd.DataFrame(
             [
@@ -1213,11 +1189,13 @@ def render_previsao(cfg: Cfg):
     """Painel de previsão: gráfico + banda + variantes + métricas/veredito."""
     close, fc, back = carrega_close(cfg)
     if cfg.conformal:
-        fc = aplica_conformal(fc, conformal(cfg.asset, cfg.delta, cfg.context, cfg.horizon))
+        fc = aplica_conformal(
+            fc, conformal(cfg.asset, cfg.delta, cfg.context, cfg.horizon, cfg.suave, cfg.suave_win)
+        )
         st.caption("Banda calibrada por conformal prediction (cobertura empírica ~80%).")
     futuro = cfg.modo == "Prever futuro"
     base = close.iloc[-1] if futuro else close.iloc[-(cfg.horizon + 1)]
-    s = compute_stats(fc, base, cfg.custo)
+    s = compute_stats(fc, base)
     draw_chart(cfg, close, fc, back, futuro, s)
     draw_metrics(cfg, close, fc, back, futuro, s)
 
@@ -1230,19 +1208,20 @@ EXPLICACOES = {
 - **Real** (linha laranja): o preço observado.
 - **Previsão (mediana)** (linha azul tracejada): o cenário central do modelo.
 - **Faixa 10–90%**: banda de incerteza — em 8 de cada 10 vezes o preço deve cair
-  dentro dela. A **cor** indica a certeza: verde (ALTA, a banda inteira está além
-  da taxa), amarelo (MÉDIA), cinza (BAIXA, dentro da zona morta).
-- **Zona morta (±taxa)**: faixa vermelha onde o movimento não cobre o custo de
-  operar — não vale a pena apostar ali.
-- **Outras linhas**: modelos sobrepostos (Chronos/foundation) e, se ligado, o
-  **ensemble** (mediana de todos).
+  dentro dela. A **cor** indica a certeza: verde (ALTA, a banda inteira está de um
+  lado do preço atual), amarelo (MÉDIA, a mediana aponta mas a banda cruza o
+  preço), cinza (BAIXA, banda muito larga).
+- **Outras linhas**: foundation models e a análise técnica (linha de direção) e,
+  se ligado, o **ensemble** (mediana de todos).
+- **Cone de volatilidade (ARIMA)**: faixa roxa = volatilidade PREVISTA pelo ARIMA
+  (que prevê vol, não direção). Largura ∝ vol esperada; alarga/estreita conforme
+  o ARIMA projeta mercado mais/menos agitado.
 
 **Métricas**
 - **Movimento previsto**: variação % da mediana, do agora ao fim da previsão.
 - **Incerteza (banda 10–90%)**: largura relativa da banda; menor = mais confiança.
-- **Retorno líquido**: movimento previsto menos a taxa. "Pior caso" usa o lado
-  adverso da banda.
-- **Certeza ALTA/MÉDIA/BAIXA**: resume se a aposta cobre a taxa com folga.
+- **Movimento no pior caso**: extremo adverso da banda (10% se alta, 90% se baixa).
+- **Certeza ALTA/MÉDIA/BAIXA**: resume se a banda fica de um lado do preço atual.
 
 **Modo**: "holdout" compara a previsão com o real já conhecido (mede o erro);
 "prever futuro" projeta à frente, com 1/3 caindo sobre dados conhecidos.
@@ -1359,9 +1338,8 @@ def main():
         unsafe_allow_html=True,
     )
     cfg = build_sidebar()
-    st.title(f"{cfg.asset} — previsão (Chronos + foundation models)")
-    # fragment com run_every dinâmico: no tempo real só o painel re-roda no timer
-    st.fragment(run_every=cfg.every if cfg.live else None)(render_panel)(cfg)
+    st.title(f"{cfg.asset} — previsão multi-modelo")
+    render_panel(cfg)
 
 
 if __name__ == "__main__":

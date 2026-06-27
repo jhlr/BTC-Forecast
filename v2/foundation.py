@@ -5,9 +5,13 @@ Cada adaptador expõe `predict_quantiles(context, prediction_length, quantile_le
 devolvendo um tensor (1, horizon, n_quantis) — então entra direto em
 `models.forecast`, no overlay e no ensemble do app, sem tratar caso a caso.
 
-Nenhum treina do zero: todos são pré-treinados (TimesFM/Google, Moirai/Salesforce,
-Lag-Llama, TTM/IBM). Rodam em CPU (overlay não é crítico em latência e o suporte
-a MPS varia entre eles).
+Nenhum foundation treina do zero: todos são pré-treinados (TimesFM/Google,
+Moirai/Salesforce, Lag-Llama, TTM/IBM). Rodam em CPU (overlay não é crítico em
+latência e o suporte a MPS varia entre eles).
+
+Também mora aqui o ARIMA (statsmodels) — um baseline estatístico clássico que,
+ao contrário dos foundation, reajusta na própria janela a cada previsão. Expõe a
+mesma interface, então entra no overlay/ensemble do mesmo jeito.
 """
 
 from __future__ import annotations
@@ -324,8 +328,113 @@ def _to_np(context) -> np.ndarray:
     return np.asarray(context, dtype=np.float32)
 
 
+# --------------------------------------------------------------------------- #
+# ARIMA (statsmodels) — baseline estatístico clássico (não é foundation)
+# --------------------------------------------------------------------------- #
+ARIMA_CTX = 128  # janela própria do ARIMA: não é rede neural, não usa contexto longo
+ARIMA_PQ = range(0, 3)  # grade de p e q testada na seleção por AIC (d=1 p/ preço)
+
+# modelos clássicos (não-foundation) sobreponíveis no gráfico — leem/ajustam
+# na própria janela de contexto a cada previsão (não baixam checkpoint).
+CLASSICOS = ["arima", "tecnico"]
+
+
+ARIMA_VOL_WIN = 14  # janela da volatilidade realizada (desvio-padrão dos retornos)
+
+
+def _best_arima_order(y, d_opts=(0, 1)):
+    """Box-Jenkins canônico: escolhe (p,d,q) + trend por menor AIC (auto.arima enxuto).
+
+    Para cada d testa o trend adequado: d=0 (série estacionária) com/sem constante
+    ('c'/'n'); d≥1 com/sem drift ('t'/'n'). Devolve `(order, trend)`.
+    """
+    from statsmodels.tsa.arima.model import ARIMA
+
+    melhor = None
+    for d in d_opts:
+        trends = ("c", "n") if d == 0 else ("n", "t")
+        for p in ARIMA_PQ:
+            for q in ARIMA_PQ:
+                for trend in trends:
+                    try:
+                        res = ARIMA(y, order=(p, d, q), trend=trend).fit()
+                    except Exception:
+                        continue
+                    if melhor is None or res.aic < melhor[0]:
+                        melhor = (res.aic, (p, d, q), trend)
+    return (melhor[1], melhor[2]) if melhor else ((0, 1, 0), "n")
+
+
+def arima_vol_forecast(
+    close,
+    context: int = ARIMA_CTX,
+    horizon: int = 12,
+    back: int = 0,
+    passo=None,
+    vol_win: int = ARIMA_VOL_WIN,
+) -> "object":
+    """ARIMA reposto para prever **VOLATILIDADE**, não direção.
+
+    O preço do BTC ≈ passeio aleatório (ARIMA não acha direção → reta). Mas a
+    volatilidade tem estrutura — clusteriza e reverte à média — e aí o ARIMA prevê
+    de verdade. Modela a vol realizada (desvio-padrão móvel dos log-retornos) com
+    Box-Jenkins (order por AIC, d∈{0,1}) e faz o forecast recursivo de H passos:
+    uma curva que reverte à média (NÃO uma reta).
+
+    Devolve isso como um **cone de preço** p/ entrar no gráfico: `mid` = último
+    preço (vol não dá direção), `low/high` = preço · exp(∓ z · vol acumulada
+    prevista). O cone alarga/estreita conforme a vol prevista — não é banda de vol
+    constante. `real` = preço real (p/ ver se ficou dentro do cone). Também carrega
+    a vol prevista/realizada por passo nas colunas `vol`/`vol_real`.
+    """
+    import warnings
+
+    import pandas as pd
+    from scipy.stats import norm
+    from statsmodels.tsa.arima.model import ARIMA
+
+    vals = np.asarray(close.to_numpy(), dtype=float)
+    split = len(vals) - back
+    ret = pd.Series(np.log(np.clip(vals, 1e-9, None))).diff()  # log-retornos
+    vol_full = ret.rolling(vol_win).std().to_numpy()  # vol realizada por candle
+    train = vol_full[:split]
+    train = train[~np.isnan(train)][-context:]
+
+    with warnings.catch_warnings():  # cala avisos de convergência
+        warnings.simplefilter("ignore")
+        try:
+            order, trend = _best_arima_order(train, d_opts=(0, 1))
+            res = ARIMA(train, order=order, trend=trend).fit()
+            vol_pred = np.asarray(res.get_forecast(horizon).predicted_mean)
+        except Exception:
+            vol_pred = np.full(horizon, train[-1])  # fallback: vol atual constante
+    vol_pred = np.clip(vol_pred, 1e-9, None)  # vol não é negativa
+
+    z = norm.ppf(0.9)  # banda 10–90%
+    cumstd = np.sqrt(np.cumsum(vol_pred**2))  # vol acumulada (variâncias somam)
+    p0 = float(vals[split - 1])
+    mid = np.full(horizon, p0)
+
+    if passo is None:
+        passo = close.index[-1] - close.index[-2]
+    ult = close.index[split - 1]
+    idx = pd.DatetimeIndex([ult + passo * (i + 1) for i in range(horizon)], name="timestamp")
+    out = pd.DataFrame(
+        {
+            "low": p0 * np.exp(-z * cumstd),
+            "mid": mid,
+            "high": p0 * np.exp(z * cumstd),
+            "vol": vol_pred,
+        },
+        index=idx,
+    )
+    out["real"] = close.reindex(idx).to_numpy()
+    out["vol_real"] = pd.Series(vol_full, index=close.index).reindex(idx).to_numpy()
+    return out
+
+
 def load(nome: str, context: int, horizon: int, freq: str = "h"):
-    """Carrega o adaptador do foundation model `nome` (mesma interface do Chronos)."""
+    """Carrega o adaptador do modelo `nome` (mesma interface do Chronos)."""
     if nome == "timesfm":
         return _TimesFM(max_context=min(context, CTX_CAP), max_horizon=horizon)
     if nome == "moirai":
@@ -334,4 +443,7 @@ def load(nome: str, context: int, horizon: int, freq: str = "h"):
         return _LagLlama(context_length=context, prediction_length=horizon, freq=freq)
     if nome == "ttm":
         return _TTM()
-    raise ValueError(f"foundation model desconhecido: {nome}. Use {list(FOUND_REPOS)}")
+    # "arima" e "tecnico" não passam por aqui: têm caminho próprio no app
+    # (arima_vol_forecast cone de volatilidade / classic.tech_forecast com OHLC),
+    # não a interface close-only de previsão de H passos.
+    raise ValueError(f"modelo desconhecido: {nome}. Use {list(FOUND_REPOS) + CLASSICOS}")
