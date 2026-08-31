@@ -5,7 +5,7 @@ numa única recomendação acionável (comprar / vender / ficar fora).
 Funil (cada porta barra antes de gastar a próxima):
   0. denoise          -> sinal limpo (feito pelo caller)
   1. diagnóstico      -> PORTA 1: há previsibilidade? (variance ratio)
-  2. ensemble         -> ponto robusto + (des)concordância entre os modelos
+  2. ensemble         -> ponto robusto + (des)concordância (foundation + baseline clássico)
   3. conformal        -> incerteza calibrada -> vira o tamanho da posição
   4. confluência téc. -> PORTA 2/3: padrões concordam (ponderado pelo regime)
   5. custo/break-even -> PORTA 4: o movimento esperado cobre a taxa?
@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from v2 import classic, models, patterns
+from v2 import baselines, classic, models, patterns
 
 # pesos da confluência técnica por regime: no curto prazo (reversão) confiamos
 # em sinais de reversão; em tendência, nos de continuação.
@@ -82,12 +82,15 @@ def decide(
     vr_k: int = 8,
     min_concordancia: float = 0.6,
     close_raw: pd.Series | None = None,
+    baseline: str | None = "ridge",
 ) -> Decisao:
     """Roda o funil completo e devolve a decisão. `forecasters`: nome -> modelo
     com `predict_quantiles` (Chronos ou foundation). `conformal_half`: array por
     passo da meia-largura calibrada do modelo ativo (opcional). `close_raw`: série
     SEM suavização p/ o diagnóstico (denoise infla a autocorrelação -> falso
-    'tendência'); se None, usa `close`."""
+    'tendência'); se None, usa `close`. `baseline`: se não-None, treina um baseline
+    clássico (Projeto 2; 'ridge'/'elasticnet'/'rf'/'gb') sobre o OHLCV e adiciona
+    seu voto de ponto ao ensemble — referência não-neural no mesmo páreo."""
     preco = float(close.iloc[-1])
     portas: list[Porta] = []
 
@@ -104,6 +107,12 @@ def decide(
         finais[nome] = float(prev["mid"].iloc[-1])
         los.append(float(prev["low"].iloc[-1]))
         his.append(float(prev["high"].iloc[-1]))
+    if baseline:
+        # voto de ponto do baseline clássico (sem banda: só entra na direção/mediana)
+        try:
+            finais["Clássico"] = baselines.forecast_point(ohlcv_df, horizon=horizon, model=baseline)
+        except Exception:
+            pass  # série curta/sem OHLCV: segue só com os foundation
     vals = np.array(list(finais.values()))
     ens = float(np.median(vals))
     move = ens / preco - 1

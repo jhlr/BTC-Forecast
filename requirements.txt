@@ -17,6 +17,7 @@ uni2ts          # Moirai
 lag-llama
 granite-tsfm    # TTM (tsfm_public)
 statsmodels     # ARIMA (baseline estatístico clássico)
+scikit-learn    # baselines clássicos de regressão (v2.baselines / painel do Projeto 2)
 
 # compat: lightning 2.1.x (travado <2.2 pelo gluonts) usa pkg_resources, removido
 # no setuptools 81. O 80.0.0 ainda tem pkg_resources e, ao contrário do 80.10.x,

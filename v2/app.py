@@ -59,6 +59,7 @@ def get_foundation(nome: str, context: int, horizon: int, freq: str):
 OUTROS_MODELOS = list(foundation.FOUND_REPOS) + foundation.CLASSICOS
 
 FEE_PADRAO = 0.001  # taxa por operação usada nos backtests (UI de custo foi removida)
+MAX_5M = 6000  # teto de velas 5m exibidas ao fundo (mantém o gráfico responsivo)
 
 
 def pipeline_de(nome: str, context: int, horizon: int, delta: str):
@@ -349,8 +350,20 @@ def draw_chart(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
     """Real + banda (cor da certeza) + previsão + variantes + break-even."""
     hist = close.iloc[-cfg.n_hist :] if futuro else close.iloc[-(cfg.n_hist + cfg.horizon) :]
     fig = go.Figure()
-    if cfg.suave != "nenhuma":  # série original (crua) ao fundo, só p/ visualização
+    # O modelo prevê no delta requisitado, mas o histórico é mostrado em 5m (fino),
+    # cobrindo a mesma janela de tempo. Em 5m nativo, usa a própria série.
+    if cfg.delta != "5m":
+        ini = hist.index[0]
+        cru = serie(cfg.asset, "5m")
+        cru = cru[cru.index >= ini].iloc[-MAX_5M:]
+        real_line = serie_proc(cfg.asset, "5m", cfg.suave, cfg.suave_win)
+        real_line = real_line[real_line.index >= ini].iloc[-MAX_5M:]
+        nome_real = "Real (5m)"
+    else:
         cru = serie(cfg.asset, cfg.delta).reindex(hist.index)
+        real_line = hist
+        nome_real = "Real"
+    if cfg.suave != "nenhuma":  # série original (crua) ao fundo, só p/ visualização
         fig.add_trace(
             go.Scatter(
                 x=cru.index,
@@ -362,7 +375,8 @@ def draw_chart(cfg: Cfg, close, fc, back: int, futuro: bool, s: Stats):
     # a série suavizada é tratada como "o real" (previsão/holdout/banda comparam com ela)
     fig.add_trace(
         go.Scatter(
-            x=hist.index, y=hist.values, name="Real", line=dict(color="#f7931a", width=1.5)
+            x=real_line.index, y=real_line.values, name=nome_real,
+            line=dict(color="#f7931a", width=1.5),
         )
     )
 
@@ -1205,7 +1219,9 @@ EXPLICACOES = {
 **O que este painel mostra:** a previsão de preço do ativo nas próximas velas.
 
 **Gráfico**
-- **Real** (linha laranja): o preço observado.
+- **Real** (linha laranja): o preço observado. Com delta > 5m o histórico é
+  mostrado em 5m (granularidade fina), mas a previsão é feita no delta escolhido —
+  por isso a previsão tem passos mais largos que a linha do real.
 - **Previsão (mediana)** (linha azul tracejada): o cenário central do modelo.
 - **Faixa 10–90%**: banda de incerteza — em 8 de cada 10 vezes o preço deve cair
   dentro dela. A **cor** indica a certeza: verde (ALTA, a banda inteira está de um

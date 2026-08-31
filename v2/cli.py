@@ -5,6 +5,7 @@ CLI única do pacote. O 1º argumento é a operação; o resto são seus argumen
     python -m v2 make  --interval 5m --start 2017-08-17
     python -m v2 tune  --csv ... --context 2048 --lr 1e-4 [--strides 1 3 12] [--full]
     python -m v2 bt    --csv ... --windows 3000
+    python -m v2 panel --csv ... --horizon 12   baselines clássicos (Projeto 2)
     python -m v2 base  --csv ... --windows 300
     python -m v2 undo  [base|best|temp] [--run-name X] [--list]
     python -m v2 save  [best|base|temp]
@@ -64,6 +65,12 @@ def main(argv: list[str] | None = None) -> None:
     pb.add_argument("--context", type=int, default=256)
     pb.add_argument("--horizon", type=int, default=12)
     pb.add_argument("--windows", type=int, default=1000)
+
+    pp = sp.add_parser("panel", help="painel de baselines clássicos (Ridge/ElasticNet/RF/GB)")
+    pp.add_argument("--csv", default="data/btc_5m_raw.csv")
+    pp.add_argument("--interval", default="1h", help="reamostra o OHLCV antes (Projeto usa 1h)")
+    pp.add_argument("--horizon", type=int, default=12)
+    pp.add_argument("--no-mlflow", action="store_true", help="não registra no MLflow")
 
     pba = sp.add_parser("base", help="registra o Chronos base no MLflow")
     pba.add_argument("--csv", default="data/btc_1h_raw.csv")
@@ -149,6 +156,21 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Acurácia baseline  : {m['baseline']:.2%}  (classe majoritária)")
         print(f"MAPE Chronos       : {m['mape']:.2%}")
         print(f"MAPE naive         : {m['mape_naive']:.2%}  (preço não muda)")
+
+    elif args.op == "panel":
+        from . import baselines, data
+
+        df = data.load_ohlcv(args.csv)
+        if args.interval and args.interval != data.interval_from_path(args.csv):
+            df = data.resample_ohlcv(df, args.interval)
+        print(f"Carregado: {len(df):,} velas ({args.interval}) de {df.index[0]} a {df.index[-1]}")
+        res = baselines.run_panel(
+            df,
+            horizon=args.horizon,
+            mlflow_uri=None if args.no_mlflow else "sqlite:///mlflow.db",
+            progress=lambda p: print(f"  treinando {p:.0%}", end="\r"),
+        )
+        print("\n" + baselines.format_panel(res))
 
     elif args.op == "base":
         from .registry import log_base

@@ -28,6 +28,10 @@ Decisões de simplificação do app Streamlit ([[modelos-classicos-overlay]],
   gráfico, sem métricas de retorno líquido. `compute_stats(fc, base)` perdeu o
   param custo (certeza = banda de um lado do preço atual). Backtests/estratégias/
   funil usam `FEE_PADRAO = 0.001` (constante). Campo `custo` saiu do `Cfg`.
+- **Gráfico em 5m, previsão no delta**: com delta > 5m, `draw_chart` mostra o
+  histórico na série 5m (fina), cobrindo a mesma janela de tempo, mas a previsão
+  segue calculada no delta (passos mais largos). Teto `MAX_5M=6000` velas 5m ao
+  fundo (responsividade). Em 5m nativo, comportamento inalterado.
 - **Só UM Bolt**: `OUTROS_MODELOS = list(FOUND_REPOS) + CLASSICOS` (sem as variantes
   bolt-tiny/mini/base). O único Bolt é o base/ativo (bolt-small). Rótulo da linha
   de overlay = `nome` direto.
